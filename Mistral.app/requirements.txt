@@ -106,3 +106,4 @@ tzdata==2026.6
     # via python-dateutil
 urllib3==2.8.0
     # via requests
+python-dotenv==1.2.4
