@@ -17,7 +17,7 @@ class ChatResponse(BaseModel):
     reply: str
 
 
-@router.post("/chat", operation_id="chat", summary="Send a message to the app's Mistral model")
+@router.post("", operation_id="chat", summary="Send a message to the app's Mistral model")
 async def chat(request: ChatRequest) -> ChatResponse:
     client = mistral_client()
     completion = client.chat.complete(
