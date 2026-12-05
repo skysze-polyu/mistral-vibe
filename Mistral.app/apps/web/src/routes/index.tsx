@@ -13,41 +13,55 @@ const STARTER_PATHS = {
   directory: "apps/web/src/routes/",
 };
 
-const HealthCheck = () => {
-  const [state, setState] = useState<"idle" | "loading" | "ok" | "error">("idle");
-  const [body, setBody] = useState("");
+const ChatBox = () => {
+  const [message, setMessage] = useState("");
+  const [reply, setReply] = useState("");
+  const [state, setState] = useState<"idle" | "sending" | "error">("idle");
 
-  const check = async () => {
-    setState("loading");
+  const send = async () => {
+    if (!message.trim()) return;
+    setState("sending");
+    setReply("");
     try {
       const base = env.VITE_API_URL.replace(/\/+$/u, "");
-      const res = await fetch(`${base}/api/health`);
-      setBody(JSON.stringify(await res.json(), null, 2));
-      setState(res.ok ? "ok" : "error");
+      const res = await fetch(`${base}/api/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = (await res.json()) as { reply: string };
+      setReply(data.reply);
+      setState("idle");
     } catch (error) {
-      setBody(String(error));
+      setReply(String(error));
       setState("error");
     }
   };
 
   return (
     <section className="mt-6 flex flex-col gap-2">
-      <button
-        type="button"
-        onClick={check}
-        className="w-fit rounded border border-current px-4 py-2 text-sm hover:bg-black/5"
-      >
-        Check API health
-      </button>
-      {state !== "idle" && (
-        <p className="text-sm">
-          Status:{" "}
-          {state === "loading" ? "loading…" : state === "ok" ? "ok (200)" : "request failed"}
-        </p>
+      <div className="flex gap-2">
+        <input
+          value={message}
+          onChange={(e) => setMessage(e.target.value)}
+          onKeyDown={(e) => e.key === "Enter" && send()}
+          placeholder="Message the model…"
+          className="w-full rounded border border-current px-3 py-2 text-sm"
+        />
+        <button
+          type="button"
+          onClick={send}
+          disabled={state === "sending"}
+          className="w-fit rounded border border-current px-4 py-2 text-sm hover:bg-black/5 disabled:opacity-50"
+        >
+          {state === "sending" ? "Sending…" : "Send"}
+        </button>
+      </div>
+      {reply && (
+        <p className="whitespace-pre-wrap rounded bg-black/5 p-3 text-sm">{reply}</p>
       )}
-      {body && (
-        <pre className="overflow-auto rounded bg-black/5 p-3 text-xs">{body}</pre>
-      )}
+      {state === "error" && !reply && <p className="text-sm">Request failed.</p>}
     </section>
   );
 };
@@ -63,7 +77,7 @@ const PlainStarter = ({ texts, appName, paths }: StarterScreenProps) => (
         directory: <code dir="ltr">{paths.directory}</code>,
       })}
     </p>
-    <HealthCheck />
+    <ChatBox />
   </main>
 );
 
