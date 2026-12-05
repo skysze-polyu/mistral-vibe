@@ -10,5 +10,8 @@ deploy
 tools
 uv.lock
 bun.lock
+.python-version
+pyproject.toml
+**/pyproject.toml
 **/__pycache__
 **/*.pyc
