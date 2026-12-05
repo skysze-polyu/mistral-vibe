@@ -1,0 +1,14 @@
+node_modules
+**/node_modules
+.venv
+**/.venv
+.git
+.nx
+apps/web
+packages/ts
+deploy
+tools
+uv.lock
+bun.lock
+**/__pycache__
+**/*.pyc
