@@ -1,93 +1,107 @@
 import { createFileRoute, redirect } from "@tanstack/react-router";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { useAppName } from "../app-name";
 import { env } from "../env";
-import { useRootScreens } from "../root-screens";
-import type { StarterScreenProps } from "../root-screens";
 
-const STARTER_PATHS = {
-  // i18n-exempt: a path
-  file: "apps/web/src/routes/index.tsx",
-  // i18n-exempt: a path
-  directory: "apps/web/src/routes/",
-};
+interface ChatMessage {
+  role: "user" | "assistant";
+  text: string;
+}
 
-const ChatBox = () => {
-  const [message, setMessage] = useState("");
-  const [reply, setReply] = useState("");
-  const [state, setState] = useState<"idle" | "sending" | "error">("idle");
+const Chat = () => {
+  const appName = useAppName();
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [input, setInput] = useState("");
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState("");
+  const bottomRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages, sending]);
 
   const send = async () => {
-    if (!message.trim()) return;
-    setState("sending");
-    setReply("");
+    const text = input.trim();
+    if (!text || sending) return;
+    setInput("");
+    setError("");
+    setMessages((prev) => [...prev, { role: "user", text }]);
+    setSending(true);
     try {
       const base = env.VITE_API_URL.replace(/\/+$/u, "");
       const res = await fetch(`${base}/api/chat`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message }),
+        body: JSON.stringify({ message: text }),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = (await res.json()) as { reply: string };
-      setReply(data.reply);
-      setState("idle");
-    } catch (error) {
-      setReply(String(error));
-      setState("error");
+      setMessages((prev) => [...prev, { role: "assistant", text: data.reply }]);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setSending(false);
     }
   };
 
   return (
-    <section className="mt-6 flex flex-col gap-2">
-      <div className="flex gap-2">
+    <main className="mx-auto flex h-dvh max-w-2xl flex-col p-4">
+      <header className="border-b border-black/10 pb-3">
+        <h1 className="text-xl font-semibold">{appName}</h1>
+        <p className="text-sm text-black/60">Chat with the app's Mistral model</p>
+      </header>
+
+      <div className="flex flex-1 flex-col gap-3 overflow-y-auto py-4">
+        {messages.length === 0 && !sending && (
+          <p className="my-auto text-center text-sm text-black/50">
+            No messages yet — say something below.
+          </p>
+        )}
+        {messages.map((m, i) => (
+          <div key={i} className={`flex ${m.role === "user" ? "justify-end" : "justify-start"}`}>
+            <div
+              className={`max-w-[80%] whitespace-pre-wrap rounded-2xl px-4 py-2 text-sm ${
+                m.role === "user" ? "bg-black text-white" : "bg-black/5"
+              }`}
+            >
+              {m.text}
+            </div>
+          </div>
+        ))}
+        {sending && (
+          <div className="flex justify-start">
+            <div className="rounded-2xl bg-black/5 px-4 py-2 text-sm text-black/50">Thinking…</div>
+          </div>
+        )}
+        <div ref={bottomRef} />
+      </div>
+
+      {error && <p className="pb-2 text-sm text-red-600">{error}</p>}
+
+      <form
+        className="flex gap-2 border-t border-black/10 pt-3"
+        onSubmit={(e) => {
+          e.preventDefault();
+          send();
+        }}
+      >
         <input
-          value={message}
-          onChange={(e) => setMessage(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && send()}
-          placeholder="Message the model…"
-          className="w-full rounded border border-current px-3 py-2 text-sm"
+          value={input}
+          onChange={(e) => setInput(e.target.value)}
+          placeholder="Message…"
+          className="w-full rounded-full border border-black/20 px-4 py-2 text-sm outline-none focus:border-black/50"
         />
         <button
-          type="button"
-          onClick={send}
-          disabled={state === "sending"}
-          className="w-fit rounded border border-current px-4 py-2 text-sm hover:bg-black/5 disabled:opacity-50"
+          type="submit"
+          disabled={sending || !input.trim()}
+          className="rounded-full bg-black px-5 py-2 text-sm text-white disabled:opacity-40"
         >
-          {state === "sending" ? "Sending…" : "Send"}
+          Send
         </button>
-      </div>
-      {reply && (
-        <p className="whitespace-pre-wrap rounded bg-black/5 p-3 text-sm">{reply}</p>
-      )}
-      {state === "error" && !reply && <p className="text-sm">Request failed.</p>}
-    </section>
+      </form>
+    </main>
   );
-};
-
-const PlainStarter = ({ texts, appName, paths }: StarterScreenProps) => (
-  <main className="mx-auto flex min-h-full max-w-2xl flex-col justify-center gap-2 p-8">
-    <p className="text-sm">{texts.starterEyebrow}</p>
-    <h1 className="text-3xl font-semibold">{appName}</h1>
-    <p>
-      {texts.starterHint({
-        // Paths read left to right in any language.
-        file: <code dir="ltr">{paths.file}</code>,
-        directory: <code dir="ltr">{paths.directory}</code>,
-      })}
-    </p>
-    <ChatBox />
-  </main>
-);
-
-/** The starter page: the contributed screen when there is one (`root-screens.tsx`), else a plain one. */
-const Home = () => {
-  const appName = useAppName();
-  const { screens, texts } = useRootScreens();
-  const Screen = screens.Starter ?? PlainStarter;
-
-  return <Screen texts={texts} appName={appName} paths={STARTER_PATHS} />;
 };
 
 export const Route = createFileRoute("/")({
@@ -99,5 +113,5 @@ export const Route = createFileRoute("/")({
       throw redirect({ href: to });
     }
   },
-  component: Home,
+  component: Chat,
 });
