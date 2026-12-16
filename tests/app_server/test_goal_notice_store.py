@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 import json
 from pathlib import Path
 from typing import Literal
@@ -15,6 +16,8 @@ from vibe.app_server._goal_notice_store import (
 )
 from vibe.app_server._model import ProtocolModel
 from vibe.app_server.models import (
+    GoalCost,
+    GoalModelCost,
     GoalNoticeDetail,
     GoalNoticeEvent,
     GoalStatus,
@@ -220,6 +223,23 @@ def test_a_partial_window_takes_only_the_notices_since_its_first_entry() -> None
     assert _ids(merged) == ["b", "new"]
 
 
+def test_a_partial_window_places_a_kept_message_without_a_turn_by_its_time() -> None:
+    """*Prepare*: A window that starts mid-history, a context message a target
+    Session keeps (no turn) inside it, and an older one above it.
+    *Do*: Merge both.
+    *Assert*: Only the one inside the window shows, before the prompt it preceded.
+    """
+    # Prepare
+    history = [_message("a", "assistant", "t1", 30), _message("u2", "user", "t2", 50)]
+    kept = [_message("older", "user", None, 5), _message("queued", "user", None, 40)]
+
+    # Do
+    merged = with_goal_notices(history, kept, complete=False)
+
+    # Assert
+    assert _ids(merged) == ["a", "queued", "u2"]
+
+
 def test_a_partial_window_keeps_the_continuation_notice_of_a_turn_it_shows() -> None:
     """*Prepare*: A window that starts with a user turn, then a continuation
     turn, and that turn's notice, recorded as the turn started.
@@ -302,6 +322,37 @@ async def test_notices_persist_and_a_rewind_drops_the_later_ones(
 
 
 @pytest.mark.asyncio
+async def test_a_notice_s_cost_is_saved_and_read_back(tmp_path: Path) -> None:
+    """*Prepare*: A completion notice that carries the goal's cost.
+    *Do*: Save it, then read the file back.
+    *Assert*: The cost reads back as it was.
+    """
+    # Prepare
+    cost = GoalCost(
+        amount_usd=1.42,
+        is_partial=True,
+        models=[
+            GoalModelCost(model="Claude Opus", amount_usd=1.42),
+            GoalModelCost(model="GLM"),
+        ],
+    )
+    notice = _notice("done", "completed", "t1", 10)
+    assert isinstance(notice.detail, GoalNoticeDetail)
+    notice = notice.model_copy(
+        update={"detail": notice.detail.model_copy(update={"cost": cost})}
+    )
+    store = GoalNoticeStore(tmp_path / GOAL_NOTICES_FILENAME, persistent=lambda: True)
+
+    # Do
+    await store.append(notice)
+
+    # Assert
+    [saved] = read_stored_goal_notices(tmp_path)
+    assert isinstance(saved.detail, GoalNoticeDetail)
+    assert saved.detail.cost == cost
+
+
+@pytest.mark.asyncio
 async def test_a_rewind_keeps_the_stop_notice_of_a_turn_it_keeps(
     tmp_path: Path,
 ) -> None:
@@ -321,6 +372,27 @@ async def test_a_rewind_keeps_the_stop_notice_of_a_turn_it_keeps(
 
     # Assert
     assert [n.id for n in store.notices] == ["set", "t1-done"]
+
+
+@pytest.mark.asyncio
+async def test_a_summary_up_to_a_message_drops_the_notices_of_the_turns_before_it(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A goal set before t1, t1's completion, and t2's pause.
+    *Do*: Summarize up to t2's prompt, which replaces t1.
+    *Assert*: Only t2's notice stays.
+    """
+    # Prepare
+    store = GoalNoticeStore(tmp_path / GOAL_NOTICES_FILENAME, persistent=lambda: True)
+    await store.append(_notice("set", "set", None, 5))
+    await store.append(_notice("t1-done", "completed", "t1", 15))
+    await store.append(_notice("t2-paused", "interrupted", "t2", 50))
+
+    # Do: t2's prompt was created at 20.
+    await store.keep_from(20, kept_turns={"t2"}, removed_turns={"t1"})
+
+    # Assert
+    assert [n.id for n in store.notices] == ["t2-paused"]
 
 
 class _ReleasedGoalNoticeDetail(ProtocolModel):
@@ -369,6 +441,61 @@ async def test_the_saved_notices_leave_out_the_turn_a_released_server_cannot_rea
     assert detail.turn_id == "t1"
 
 
+@pytest.mark.asyncio
+async def test_a_reopened_store_marks_the_start_of_each_goal_the_user_set(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: Saved notices of a goal the user set and of one the model
+    created, each with two continuations recorded under hidden message ids.
+    *Do*: Read them back in a new store, as a reopened session does, and as a
+    read of a session no adapter has open does.
+    *Assert*: Both reads mark only the first continuation of the user's goal as
+    starting a goal; the file never holds the mark, which a released server
+    could not read.
+    """
+    # Prepare
+    path = tmp_path / GOAL_NOTICES_FILENAME
+    saving = GoalNoticeStore(path, persistent=lambda: True)
+
+    def notice(notice_id: str, event: GoalNoticeEvent, goal: str) -> PublicNoticeEntry:
+        entry = _notice(notice_id, event, None, len(saving.notices))
+        return entry.model_copy(
+            update={"detail": entry.detail.model_copy(update={"goal_id": goal})}
+        )
+
+    for entry in (
+        notice("goal-notice-1", "set", "user-goal"),
+        notice("goal-continuation-1", "continued", "user-goal"),
+        notice("goal-continuation-2", "continued", "user-goal"),
+        notice("goal-notice-model-1", "set", "model-goal"),
+        notice("goal-continuation-3", "continued", "model-goal"),
+        notice("goal-continuation-4", "continued", "model-goal"),
+    ):
+        await saving.append(entry)
+    reopened = GoalNoticeStore(path, persistent=lambda: True)
+
+    # Do
+    await reopened.restore()
+    unattached = read_stored_goal_notices(tmp_path)
+
+    # Assert
+    def starts(notices: Sequence[PublicNoticeEntry]) -> list[str]:
+        return [
+            n.id
+            for n in notices
+            if isinstance(n.detail, GoalNoticeDetail) and n.detail.starts_goal
+        ]
+
+    assert starts(reopened.notices) == ["goal-continuation-1"]
+    assert starts(unattached) == ["goal-continuation-1"]
+    raw = path.read_text(encoding="utf-8")
+    assert "startsGoal" not in raw
+    saved = json.loads(raw)["notices"]
+    assert len(saved) == 6
+    for stored in saved:
+        _ReleasedGoalNoticeDetail.model_validate(stored["detail"])
+
+
 def test_a_notice_file_with_non_ascii_text_reads_back(tmp_path: Path) -> None:
     """*Prepare*: A notice whose objective is not ASCII, saved as UTF-8.
     *Do*: Read it back without a live store.
@@ -391,3 +518,40 @@ def test_a_notice_file_with_non_ascii_text_reads_back(tmp_path: Path) -> None:
 
     # Assert
     assert [n.message for n in notices] == ["Goal set: café ✓ 日本"]
+
+
+def test_a_page_ending_before_newer_entries_takes_a_late_notice_of_its_turn() -> None:
+    """*Prepare*: An older page whose last turn's continuation notice was made
+    after the first entry of the newer page, a user message queued meanwhile.
+    *Do*: Merge the notice into the page, saying where the newer page begins.
+    *Assert*: The notice stays on this page: the newer page does not show its
+    turn.
+    """
+    # Prepare
+    page = [_message("u1", "user", "t1", 10), _message("a2", "assistant", "t2", 30)]
+    notice = _notice("n", "continued", "t2", 35)
+
+    # Do
+    merged = with_goal_notices(page, [notice], complete=False, before_at=34)
+
+    # Assert
+    assert _ids(merged) == ["u1", "n", "a2"]
+
+
+def test_a_page_ending_before_newer_entries_leaves_a_later_notice_without_a_turn() -> (
+    None
+):
+    """*Prepare*: An older page, and a notice without a turn made after the
+    first entry of the newer page.
+    *Do*: Merge the notice into the page, saying where the newer page begins.
+    *Assert*: The page leaves it to the newer page, which places it by its time.
+    """
+    # Prepare
+    page = [_message("u1", "user", "t1", 10), _message("a1", "assistant", "t1", 20)]
+    notice = _notice("n", "set", None, 40)
+
+    # Do
+    merged = with_goal_notices(page, [notice], complete=True, before_at=34)
+
+    # Assert
+    assert _ids(merged) == ["u1", "a1"]

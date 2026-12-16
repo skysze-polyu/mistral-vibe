@@ -6,8 +6,10 @@ pub(crate) mod grouping;
 mod hook_anchor;
 pub(crate) mod local;
 mod older;
+mod paste_folds;
 pub(crate) mod patch;
 mod prompt_hooks;
+pub(crate) mod rewind_targets;
 mod scheduled_loop;
 mod settle;
 mod shown;
@@ -23,6 +25,7 @@ use serde_json::Value;
 use grouping::is_hidden_hook_notice;
 pub use grouping::{effect_kind, groups_with_tools, Group};
 pub use older::HistoryCursor;
+pub use paste_folds::{is_paste_key, paste_key};
 use patch::appended_text;
 pub use patch::apply_json_patch;
 pub use scheduled_loop::{split_prompt as split_loop_prompt, FiredLoop};
@@ -115,9 +118,9 @@ pub struct TranscriptEntry<'a> {
 }
 
 impl TranscriptEntry<'_> {
-    /// Whether the body shows: `expanded` flips the default, and questions default open.
+    /// Whether the body shows: `expanded` flips the default, and questions and `!` commands default open.
     pub fn is_open(&self, expanded: &HashSet<String>) -> bool {
-        expanded.contains(self.id) != grouping::is_question(self.entry)
+        expanded.contains(self.id) != grouping::opens_unfolded(self.entry)
     }
 }
 
@@ -228,6 +231,7 @@ impl Transcript {
                     let text = crate::display_content::render(
                         &message.text("\n"),
                         message.user_display_content.as_ref(),
+                        0,
                     );
                     (index, stored.id.clone(), text)
                 })
@@ -500,6 +504,13 @@ impl Transcript {
         }
         self.dismissed.insert(id.to_owned());
         self.next_rev += 1;
+    }
+
+    /// Whether any row belongs to `turn_id`.
+    pub fn has_turn(&self, turn_id: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|stored| stored.raw["turnId"].as_str() == Some(turn_id))
     }
 
     /// The `turn_id` rows the server settled as output the model never kept.
@@ -830,6 +841,7 @@ impl Transcript {
                             .is_some_and(|output| !output.is_empty())
                 }
                 HistoryEntry::Reasoning(_) => true,
+                HistoryEntry::Checkpoint(checkpoint) => checkpoint.kind == grouping::SUMMARY,
                 HistoryEntry::Message(_) => stored.fired_loop.is_some(),
                 _ => false,
             },
@@ -846,23 +858,23 @@ impl Transcript {
             .is_some_and(|stored| matches!(stored.typed, HistoryEntry::Reasoning(_)))
     }
 
-    /// Whether the entry `id` defaults open: a question, see [`TranscriptEntry::is_open`].
+    /// Whether the entry `id` defaults open: a question or a `!` command, see [`TranscriptEntry::is_open`].
     pub fn opens_unfolded(&self, id: &str) -> bool {
         self.indices
             .get(id)
             .and_then(|&index| self.entries.get(index))
-            .is_some_and(|stored| grouping::is_question(&stored.typed))
+            .is_some_and(|stored| grouping::opens_unfolded(&stored.typed))
     }
 
-    /// Every toggle key Ctrl+O unfolds: each folded group plus each entry a
-    /// click can fold, except questions. The id set does not depend on the group's running state.
+    /// Every toggle key Ctrl+O unfolds: each folded group plus each entry a click can
+    /// fold, except questions and `!` commands. The id set does not depend on the group's running state.
     pub fn expandable_ids(&self) -> Vec<String> {
         let mut ids = Vec::new();
         for value in self.lines() {
             if let Some(group) = value.group.as_ref().filter(|group| group.first) {
                 ids.push(group.key.clone());
             }
-            if self.is_expandable(value.id) && !grouping::is_question(value.entry) {
+            if self.is_expandable(value.id) && !grouping::opens_unfolded(value.entry) {
                 ids.push(value.id.to_owned());
             }
         }
@@ -905,14 +917,15 @@ impl Transcript {
             })
     }
 
-    /// Whether `turn_id` produced a non-empty assistant reply.
-    pub fn turn_has_answer(&self, turn_id: &str) -> bool {
+    /// Whether the agent did anything in `turn_id`. Messages count only from
+    /// the assistant and notices never do; any other entry, an unknown kind
+    /// included, counts as the agent's.
+    pub fn turn_has_agent_activity(&self, turn_id: &str) -> bool {
         self.turn_entries(turn_id)
             .any(|stored| match &stored.typed {
-                HistoryEntry::Message(msg) => {
-                    msg.role == "assistant" && !msg.text("").trim().is_empty()
-                }
-                _ => false,
+                HistoryEntry::Message(msg) => msg.role == "assistant",
+                HistoryEntry::Notice(_) => false,
+                _ => true,
             })
     }
 

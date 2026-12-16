@@ -25,7 +25,7 @@ timeline: Timeline = [
     _steer("recite the fable", "steer-2"),
     assistant_msg(tall_reply("c", 30)),
     turn_completed(),
-    WHEEL_UP * 15,
+    WHEEL_UP * 14,
 ]
 
 # The second steer's text just left the viewport: the pin shows it right above the reply that follows it.

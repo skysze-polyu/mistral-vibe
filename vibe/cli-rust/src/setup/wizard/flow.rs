@@ -105,7 +105,9 @@ pub async fn run_wizard(
                 state.redraw_pending = true;
             }
             // The success dwell is UI time: it runs before the next key's fence, so a scenario advances past it.
-            _ = crate::clock::sleep_until(wizard.browser_sign_in.finished_at()), if wizard.open => {
+            _ = crate::clock::sleep_until(wizard.browser_sign_in.finished_at()),
+                if wizard.open =>
+            {
                 let (_, action) = wizard.browser_sign_in.finished.take().expect("armed");
                 let client = client.as_ref().expect("the sign-in flow is past the gate");
                 if let Some(close) =
@@ -115,6 +117,18 @@ pub async fn run_wizard(
                     return Ok(close);
                 }
                 state.redraw_pending = true;
+            }
+            // Fold sign-in transitions before reading keys so Esc cannot act on stale state.
+            event = async { sign_in_rx.as_mut().expect("armed").recv().await },
+                if wizard.open && sign_in_rx.is_some() =>
+            {
+                match event {
+                    Some(event) => {
+                        super::sign_in::apply_sign_in_event(&mut wizard.browser_sign_in, event);
+                        state.redraw_pending = true;
+                    }
+                    None => sign_in_rx = None,
+                }
             }
             Some(event) = input.recv() => {
                 if matches!(event, Event::Resize(..)) {
@@ -132,12 +146,22 @@ pub async fn run_wizard(
                             .then_some((mouse.column, mouse.row));
                         app.view.mouse_position = next;
                         crate::pointer::sync(app);
-                        if ended || mouse::hover_changed(app, wizard, prev, next) {
+                        if ended || mouse::hover_changed(app, prev, next) {
                             state.redraw_pending = true;
                         }
                     } else {
-                        if let Some(target) = crate::mouse::route_at(app, mouse, row) {
-                            mouse::handle_mouse(app, wizard, mouse, target);
+                        if let Some(action) = crate::mouse::route_at(app, mouse, row)
+                            .and_then(|target| mouse::handle_mouse(app, wizard, mouse, target))
+                        {
+                            if let Some(client) = client.as_ref() {
+                                if let Some(close) =
+                                    handle_onboarding_action(wizard, &mut sign_in_rx, client, action)
+                                        .await
+                                {
+                                    mouse::cleanup_overlay(app);
+                                    return Ok(close);
+                                }
+                            }
                         }
                         if let Some(position) = crate::mouse::drag_scroll(
                             app,
@@ -179,15 +203,6 @@ pub async fn run_wizard(
                     state.apply_input(InputOutcome::Redraw { reset_blink: false });
                 }
                 crate::terminal::hold_cell_reports(app.view.mouse.holds_target());
-            }
-            Some(event) = async {
-                match &mut sign_in_rx {
-                    Some(handle) => handle.recv().await,
-                    None => std::future::pending().await,
-                }
-            }, if wizard.open && sign_in_rx.is_some() => {
-                super::sign_in::apply_sign_in_event(&mut wizard.browser_sign_in, event);
-                state.redraw_pending = true;
             }
             // The last tracked task may end without sending anything: re-check the ack.
             _ = crate::work::finished(), if replaying => state.redraw_pending = true,
@@ -255,29 +270,28 @@ async fn wizard_key(
     }
 }
 
-/// Paint the wizard's frame, synchronized like the loop's draws: the wizard
-/// owns the whole screen, so the shared mouse regions rebuild around it.
+/// Paint the wizard's frame; the backend synchronizes it like the loop's draws.
+/// The wizard owns the whole screen, so the shared mouse regions rebuild around it.
 fn draw(
     terminal: &mut crate::terminal::Tui,
     app: &mut App,
     wizard: &mut OnboardingState,
 ) -> Result<()> {
-    use crossterm::SynchronizedUpdate;
-    std::io::stdout().sync_update(|_| {
-        terminal.draw(|f| {
-            app.chat_input.normalize_positions();
-            app.view.mouse_regions.clear();
-            crate::mouse::register_region(app, f.area(), crate::mouse::MouseTarget::Onboarding);
-            app.view.link_hitmap.clear();
-            super::paint::draw(app, wizard, f, f.area());
-            crate::terminal_hyperlinks::mark(
-                app,
-                f.buffer_mut(),
-                crate::mouse::MouseTarget::OnboardingLinks,
-            );
-            app.view.wide_cells.refresh(f.buffer_mut());
-        })
-    })??;
+    terminal.draw(|f| {
+        app.chat_input.normalize_positions();
+        app.view.mouse_regions.clear();
+        app.view.selection_spans.clear();
+        crate::mouse::register_region(app, f.area(), crate::mouse::MouseTarget::Onboarding);
+        app.view.link_hitmap.clear();
+        app.view.wizard_clicks.clear();
+        super::paint::draw(app, wizard, f, f.area());
+        crate::terminal_hyperlinks::mark(
+            app,
+            f.buffer_mut(),
+            crate::mouse::MouseTarget::OnboardingLinks,
+        );
+        app.view.wide_cells.refresh(f.buffer_mut());
+    })?;
     crate::pointer::sync(app);
     crate::terminal_notifier::flush(app);
     Ok(())

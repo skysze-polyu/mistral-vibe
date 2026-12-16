@@ -26,7 +26,8 @@ Known gaps versus the legacy engine-side recorder, accepted for this backend:
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import asyncio
+from collections.abc import Callable, Mapping
 from itertools import islice
 from operator import attrgetter, indexOf
 from pathlib import Path
@@ -53,6 +54,7 @@ from vibe.app_server.models import (
 from vibe.core.checkpoints import Checkpointer, FileState, FileStore
 from vibe.core.review import ReviewManager
 from vibe.observability.logging import logger
+from vibe.utils.session_environment import fallback_cwd
 
 
 class RewindFileSnapshots:
@@ -82,9 +84,61 @@ class RewindFileSnapshots:
         # The history the last file-effect pass read: its entries recorded all
         # they had to, so a later pass skips them while they stay the same objects.
         self._observed_history: tuple[PublicHistoryEntry, ...] = ()
+        # The files ``read_ahead`` read for the state ``observe`` folds now.
+        self._read_ahead: Mapping[str, FileState | None] = {}
 
-    def observe(self, state: PublicSessionState) -> None:
-        """Fold one translated session state into the snapshot log."""
+    async def read_ahead(
+        self, state: PublicSessionState
+    ) -> dict[str, FileState | None]:
+        """Read, off the event loop, the files ``observe(state)`` reads: the
+        open turn's when ``state`` ends it, the carried ones when it starts a
+        turn, and those of its new file effects that carry no replaced text or
+        whose start content is rebuilt from edits.
+        """
+        active = _active_turn(state)
+        turn_changes = active != self._observed_active
+        history = tuple(state.history or ())
+        paths: set[str] = set()
+        for entry in history[unchanged_prefix(self._observed_history, history) :]:
+            if (
+                not isinstance(entry, PublicEffectEntry)
+                or entry.id in self._seen_effects
+                or entry.turn_id is None
+                or entry.turn_id not in {self._begun_turn, active}
+                or (touch := self._file_touch(entry)) is None
+            ):
+                continue
+            path, replaced = touch
+            if (
+                replaced is None
+                or path in self._reconstructed
+                # Sealing the turn reads back every path it touched.
+                or (turn_changes and entry.turn_id == self._begun_turn)
+            ):
+                paths.add(path)
+        if turn_changes:
+            paths.update(self._checkpointer.view().last_turn_paths(), self._pending_pre)
+        if not paths:
+            return {}
+        return await asyncio.to_thread(
+            lambda: {path: self._read_file(path) for path in paths}
+        )
+
+    def observe(
+        self,
+        state: PublicSessionState,
+        read: Mapping[str, FileState | None] | None = None,
+    ) -> None:
+        """Fold one translated session state into the snapshot log, with the
+        files ``read_ahead`` read for it; any other file is read here.
+        """
+        self._read_ahead = read or {}
+        try:
+            self._observe(state)
+        finally:
+            self._read_ahead = {}
+
+    def _observe(self, state: PublicSessionState) -> None:
         active = _active_turn(state)
         if active != self._observed_active:
             # A terminal snapshot can carry the last completed file effects.
@@ -151,7 +205,7 @@ class RewindFileSnapshots:
 
     def drop_from(self, anchor: str) -> None:
         """Forget the turns a rewind to ``anchor`` truncated."""
-        cut = self._anchors.get(anchor)
+        cut = self._cut(anchor)
         if cut is None:
             # Every recorded turn follows an anchor that was never recorded,
             # so the rewind truncated all of them.
@@ -166,8 +220,10 @@ class RewindFileSnapshots:
         self._turns = {turn: cp for turn, cp in self._turns.items() if cp < cut}
         self._anchors = {entry: cp for entry, cp in self._anchors.items() if cp < cut}
 
-    def forked(self, anchor: str, renamed: dict[str, str]) -> RewindFileSnapshots:
-        """The snapshots a fork before ``anchor`` inherits.
+    def forked(
+        self, anchor: str | None, renamed: dict[str, str]
+    ) -> RewindFileSnapshots:
+        """The snapshots a fork before ``anchor`` inherits; all, for ``None``.
 
         ``renamed`` maps source anchor entry ids to the fork's own entry ids.
         """
@@ -175,7 +231,15 @@ class RewindFileSnapshots:
         forked._next_checkpoint = self._next_checkpoint
         # A fork is cut from a settled session: its first turn starts clean.
         forked._status_known = True
-        cut = self._anchors.get(anchor)
+        if anchor is None:
+            forked._checkpointer = self._checkpointer.sealed_copy()
+            forked._anchors = {
+                renamed[entry]: cp
+                for entry, cp in self._anchors.items()
+                if entry in renamed
+            }
+            return forked
+        cut = self._cut(anchor)
         if cut is None:
             return forked
         forked._checkpointer = self._checkpointer.prefix_before(cut)
@@ -186,8 +250,20 @@ class RewindFileSnapshots:
         }
         return forked
 
+    def knows(self, anchor: str) -> bool:
+        """Whether a turn opened by ``anchor`` (an entry or a turn id) is recorded."""
+        return self._cut(anchor) is not None
+
+    def _cut(self, anchor: str) -> int | None:
+        """The checkpoint a rewind to ``anchor`` cuts at.
+
+        ``anchor`` is the user entry that opened a turn, or the id of a turn no
+        user entry opened (a goal continuation).
+        """
+        return self._anchors.get(anchor, self._turns.get(anchor))
+
     def _plan(self, anchor: str) -> dict[str, FileState]:
-        cut = self._anchors.get(anchor)
+        cut = self._cut(anchor)
         if cut is None:
             return {}
         plan = self._checkpointer.view().restore_plan_to_turn(cut)
@@ -387,6 +463,13 @@ class RewindFileSnapshots:
         return FileState.from_text("".join(lines)), exact
 
     def _read(self, path: str) -> FileState | None:
+        if path in self._read_ahead:
+            return self._read_ahead[path]
+        return self._read_file(path)
+
+    def _read_file(self, path: str) -> FileState | None:
+        # Never reads ``_read_ahead``: ``read_ahead``'s thread calls it while
+        # an ``observe`` on the event loop can swap that map.
         try:
             return self._files.read(path)
         except OSError:
@@ -396,7 +479,7 @@ class RewindFileSnapshots:
             return None
 
     def _resolve(self, path: str) -> str:
-        cwd = self._cwd() or str(Path.cwd())
+        cwd = self._cwd() or str(fallback_cwd())
         absolute = Path(path) if Path(path).is_absolute() else Path(cwd) / path
         return str(absolute.resolve())
 
@@ -409,8 +492,22 @@ class UnavailableRewindFileSnapshots:
     different files, or none, at those paths.
     """
 
-    def observe(self, state: PublicSessionState) -> None:
+    async def read_ahead(
+        self, state: PublicSessionState
+    ) -> dict[str, FileState | None]:
+        """Read nothing: nothing is recorded."""
+        return {}
+
+    def observe(
+        self,
+        state: PublicSessionState,
+        read: Mapping[str, FileState | None] | None = None,
+    ) -> None:
         """Ignore the state: nothing is recorded."""
+
+    def knows(self, anchor: str) -> bool:
+        """No turn: nothing was recorded."""
+        return False
 
     def restorable_paths(self, anchor: str) -> list[str]:
         """No path: nothing was recorded."""
@@ -424,7 +521,7 @@ class UnavailableRewindFileSnapshots:
         """Nothing to forget."""
 
     def forked(
-        self, anchor: str, renamed: dict[str, str]
+        self, anchor: str | None, renamed: dict[str, str]
     ) -> UnavailableRewindFileSnapshots:
         """A fork's files are no more on this disk than its source's."""
         return self

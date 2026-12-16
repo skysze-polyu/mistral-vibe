@@ -21,6 +21,8 @@ from vibe.app_server.smart_approve._classifier import (
 )
 from vibe.app_server.smart_approve._local import LocalToolPolicy
 from vibe.app_server.smart_approve._policy import (
+    BROWSER_APPROVAL_REASON,
+    SMART_APPROVE_FIELD,
     SmartApprovePolicy,
     SmartApproveSessions,
 )
@@ -32,12 +34,15 @@ from vibe.app_server.smart_approve._wiring import (
     ClassifierRoutes,
     SmartApproveSlot,
     local_tool_policy,
+    smart_approve_policy,
 )
 
 __all__ = [
+    "BROWSER_APPROVAL_REASON",
     "CLASSIFIER_PROMPT",
     "CLASSIFIER_PROMPT_VERSION",
     "CLASSIFY_TIMEOUT_S",
+    "SMART_APPROVE_FIELD",
     "Classifier",
     "ClassifierRoute",
     "ClassifierRoutes",
@@ -47,4 +52,5 @@ __all__ = [
     "SmartApproveSessions",
     "SmartApproveSlot",
     "local_tool_policy",
+    "smart_approve_policy",
 ]

@@ -20,7 +20,7 @@ from pydantic import (
     model_validator,
 )
 
-from ....session_values import EXPERIMENTAL
+from ....session_values import EXPERIMENTAL, _known_tags, _variant_tag
 from .base import SessionModel, read_unknown_variant, write_unknown_variant
 from .common import EncryptedValue, Uri
 
@@ -103,12 +103,16 @@ class _ContentBlockBase(SessionModel):
 
     def __eq__(self, other: object) -> bool:
         # The origin is where the block came from, not its value: a block of a Hook's view
-        # equals the same block built by hand.
+        # equals the same block built by hand. Fields only, as pydantic compares: a saved
+        # block's unknown fields, kept for its next save, are not its value either.
         if not isinstance(other, _ContentBlockBase):
             return NotImplemented
         return (
             type(self) is type(other)
-            and self.__dict__ == other.__dict__
+            and all(
+                self.__dict__.get(name) == other.__dict__.get(name)
+                for name in type(self).model_fields
+            )
             and self.__pydantic_extra__ == other.__pydantic_extra__
             and self._dropped_meta == other._dropped_meta
         )
@@ -289,7 +293,7 @@ class UnknownContentBlock(SessionModel):
     @model_validator(mode="before")
     @classmethod
     def wrap_wire_block(cls, value: object) -> object:
-        return read_unknown_variant(value)
+        return read_unknown_variant(value, _CONTENT_BLOCK_TYPES)
 
     @model_serializer(mode="wrap")
     def write_wire_block(
@@ -299,11 +303,7 @@ class UnknownContentBlock(SessionModel):
 
 
 def _content_block_variant(value: object) -> str | None:
-    block_type = value.get("type") if isinstance(value, dict) else getattr(value, "type", None)
-    # A missing or non-string type is malformed, not unknown: no variant accepts it.
-    if not isinstance(block_type, str):
-        return None
-    return block_type if block_type in _CONTENT_BLOCK_TYPES else "unknown"
+    return _variant_tag(value, "type", _CONTENT_BLOCK_TYPES)
 
 
 type ContentBlock = Annotated[
@@ -317,13 +317,7 @@ type ContentBlock = Annotated[
     Discriminator(_content_block_variant),
 ]
 
-# The tags of the union's variants, so a new block type is known once it joins the union.
-_CONTENT_BLOCK_TYPES: frozenset[str] = frozenset(
-    metadata.tag
-    for variant in get_args(get_args(ContentBlock.__value__)[0])
-    for metadata in variant.__metadata__
-    if isinstance(metadata, Tag) and metadata.tag != "unknown"
-)
+_CONTENT_BLOCK_TYPES = _known_tags(ContentBlock)
 
 
 # TODO: remove with the guard on UserInputCallback.message.
@@ -345,7 +339,7 @@ def refuse_unsupported_blocks(
     """
     for block in blocks:
         if isinstance(block, UnknownContentBlock):
-            raise ValueError(f"content block type {block.original_type!r} is not supported")
+            raise ValueError(UNKNOWN_BLOCK_TYPE_NOT_SUPPORTED)
         if isinstance(block, EncryptedContentBlock):
             # The worker decrypts this block. A Turn refuses it while it is still sealed
             # (``to_core_content``).
@@ -365,6 +359,10 @@ def refuse_unsupported_blocks(
     return blocks
 
 
+# Fixed texts: a refusal reaches the verdict and the receipt a host keeps, so it never quotes the
+# client's type or audience, which can be of any length.
+UNKNOWN_BLOCK_TYPE_NOT_SUPPORTED = "content block type is not supported"
+UNKNOWN_AUDIENCE_NOT_SUPPORTED = "content audience is not supported"
 AUDIO_NOT_SUPPORTED = "audio content is not supported yet"
 SVG_NOT_SUPPORTED = "SVG images are not supported; send a PNG, JPEG, GIF or WebP image instead"
 
@@ -397,7 +395,7 @@ def _annotations_refusal(annotations: ContentAnnotations | None) -> str | None:
         return None
     for audience in annotations.audience or []:
         if audience not in _KNOWN_AUDIENCES:
-            return f"content audience {audience!r} is not supported"
+            return UNKNOWN_AUDIENCE_NOT_SUPPORTED
     priority = annotations._dropped_priority
     if priority is not None:
         return f"content priority {priority:g} is not between 0 and 1"

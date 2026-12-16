@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
@@ -8,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import threading
 from typing import TYPE_CHECKING, Self
 
 # GitPython resolves the git executable at import time and raises when it is
@@ -23,8 +25,14 @@ from vibe.core.git.errors import (
     GitUnavailableError,
 )
 from vibe.core.git.fetch import UnsafeGitFetchError, fetch_remote
-from vibe.core.git.remote import GitHubRemoteInfo, find_github_remote, find_remote_url
+from vibe.core.git.remote import (
+    GitHubRemoteInfo,
+    find_github_remote,
+    find_remote_url,
+    names_github_repository,
+)
 from vibe.core.trusted_folders import TrustedFoldersManager, trusted_folders_manager
+from vibe.observability.logging import logger
 from vibe.utils.platform import (
     configure_git_python_executable,
     git_python_import_environment,
@@ -142,6 +150,63 @@ def _git_python() -> _GitPython:
     )
 
 
+def import_git_python() -> None:
+    """Import GitPython now, if this machine has a trusted git.
+
+    Its first import sets ``GIT_PYTHON_GIT_EXECUTABLE`` in the process
+    environment for the import's own refresh. A process that serves many
+    connections does it before serving, so that write never races a command
+    another session starts. Without git, the import waits for the first git
+    operation, which then fails as it always did.
+    """
+    with suppress(GitUnavailableError):
+        _git_python()
+
+
+async def prewarm_git_python(timeout: float) -> None:
+    """Run :func:`import_git_python` and wait for it, ``timeout`` seconds at
+    most. A failure or a timeout is logged, never raised: the import then
+    happens at the first git operation, as without the warm-up.
+
+    The import runs on a daemon thread, not on the loop's executor: closing
+    the loop waits for the executor's threads, so a ``git version`` that
+    hangs would hold up the process's exit. The wait ends as soon as the
+    import does, however it ends.
+    """
+    loop = asyncio.get_running_loop()
+    done: asyncio.Future[None] = loop.create_future()
+
+    def finish() -> None:
+        if not done.done():
+            done.set_result(None)
+
+    def run() -> None:
+        try:
+            import_git_python()
+        except Exception:
+            logger.warning("Could not import GitPython ahead of use", exc_info=True)
+        finally:
+            try:
+                loop.call_soon_threadsafe(finish)
+            except RuntimeError:  # The loop closed while git ran.
+                pass
+
+    try:
+        threading.Thread(target=run, name="vibe-git-import", daemon=True).start()
+    except RuntimeError:  # No thread left: "can't start new thread".
+        logger.warning(
+            "Could not start importing GitPython ahead of use", exc_info=True
+        )
+        return
+    try:
+        # Shielded: a timeout leaves the import running on its thread.
+        await asyncio.wait_for(asyncio.shield(done), timeout)
+    except TimeoutError:
+        logger.warning(
+            "GitPython is still importing after %ss; carrying on without it", timeout
+        )
+
+
 @dataclass(frozen=True)
 class RepoPaths:
     common_git_dir: Path
@@ -216,6 +281,14 @@ def untrusted_status_options(
         if repository_is_trusted(repo, trust_store, trust_root=trust_root)
         else ("--ignore-submodules=all",)
     )
+
+
+def commit_is_stored(repo: Repo, commit: str) -> bool:
+    try:
+        repo.git.rev_parse("--quiet", "--verify", f"{commit}^{{commit}}")
+    except _git_python().git_command_error:
+        return False
+    return True
 
 
 def has_indexed_submodules(repo: Repo, *, base_commit: str | None = None) -> bool:
@@ -314,7 +387,7 @@ class GitRepo:  # noqa: PLR0904 - every git operation goes through here
     those read .git/HEAD and the loose ref files, and a reftable repository
     keeps only the placeholder "ref: refs/heads/.invalid" there. The one
     exception, :meth:`has_commits_on_disk`, is for paths that must not start
-    git, and asks git for a reftable repository.
+    git, and asks git for a reftable or SHA-256 repository.
     """
 
     def __init__(
@@ -481,6 +554,10 @@ class GitRepo:  # noqa: PLR0904 - every git operation goes through here
         except GitError:
             return None
 
+    def pushes_to(self, branch: str, repository: str) -> bool:
+        url = self.push_remote_url(branch)
+        return url is not None and names_github_repository(url, repository)
+
     def has_commits(self) -> bool:
         # Refs only: peeling HEAD to its commit opens the packs, which takes
         # seconds in a partial clone with thousands of them.
@@ -496,16 +573,22 @@ class GitRepo:  # noqa: PLR0904 - every git operation goes through here
     def has_commits_on_disk(self) -> bool:
         """:meth:`has_commits` read from the ref files, without starting git.
 
-        A reftable repository keeps its refs where GitPython cannot read them;
-        only there does this ask git. Unlike :meth:`has_commits`, it does not
-        see what git would refuse, such as a repository of another owner.
+        GitPython reads neither a reftable repository's refs nor SHA-256
+        commit ids; only there does this ask git. Unlike :meth:`has_commits`,
+        it does not see what git would refuse, such as a repository of another
+        owner.
         """
         from git.refs.symbolic import SymbolicReference
 
         try:
             SymbolicReference.dereference_recursive(self._repo, "HEAD")
         except ValueError:
-            if (Path(self._repo.common_dir) / "reftable").is_dir():
+            if (Path(self._repo.common_dir) / "reftable").is_dir() or (
+                self._repo.config_reader("repository").get_value(
+                    "extensions", "objectformat", "sha1"
+                )
+                != "sha1"
+            ):
                 return self.has_commits()
             return False
         # GitPython asserts and indexes its way through a malformed ref file.
@@ -658,6 +741,13 @@ class GitRepo:  # noqa: PLR0904 - every git operation goes through here
             return self._repo.git.rev_parse("--verify", "HEAD^{commit}")
         except self._gitpy.git_command_error as e:
             raise GitError(f"Failed to read the HEAD commit: {e}") from e
+
+    def is_linked_worktree(self) -> bool:
+        try:
+            common_git_dir = Path(self._repo.common_dir).resolve()
+        except OSError as e:
+            raise GitError(f"Failed to read the repository layout: {e}") from e
+        return Path(self._repo.git_dir).resolve() != common_git_dir
 
     # Derived on first use, not in __init__: reading the repository layout can
     # fail on a linked worktree with a separate git directory, and a caller that

@@ -26,7 +26,7 @@ from vibe.core.config.layers.project import ProjectConfigLayer
 from vibe.core.config.layers.user import SuppliedUserConfigLayer
 from vibe.core.config.orchestrator import ConfigOrchestrator
 from vibe.core.config.vibe_schema import VibeConfigSchema
-from vibe.core.tools.builtins.web_fetch import WebFetchConfig
+from vibe.core.tools.builtins.web_fetch import LEGACY_CHROME_USER_AGENT
 from vibe.core.trusted_folders import trusted_folders_manager
 
 
@@ -128,6 +128,23 @@ async def test_the_removed_installed_agents_setting_loads_without_a_notice(
     assert schema["type"] == "array"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [True, False])
+async def test_the_removed_auto_update_setting_loads_without_a_notice(
+    value: bool,
+) -> None:
+    # Vibe asks before it updates, so no settings screen offers this switch.
+    assert "enable_auto_update" not in VibeConfigSchema.model_fields
+    config = await _supplied({"strict_config": True, "enable_auto_update": value})
+
+    assert not config.validation_warnings
+    for layer in ("user-toml", "project-toml", "agent-profile"):
+        assert _issues({"enable_auto_update": value}, layer=layer) == {}
+    schema = config_json_schema(VibeConfigSchema)["properties"]["enable_auto_update"]
+    assert schema["deprecated"] is True
+    assert schema["type"] == "boolean"
+
+
 def test_tool_paths_left_in_a_config_is_flagged_as_no_longer_used() -> None:
     # The startup migration drops it from the files Vibe writes, but not from
     # an agent profile.
@@ -179,7 +196,7 @@ def test_tool_filters_naming_retired_tools_are_flagged() -> None:
                 "user-toml",
                 {
                     "enabled_tools": ["read_file", "bash_output"],
-                    "disabled_tools": ["web_search", "web_search", "Web_Fetch"],
+                    "disabled_tools": ["grep", "web_search", "Web_Fetch", "web_fetch"],
                 },
             )
         ],
@@ -188,11 +205,22 @@ def test_tool_filters_naming_retired_tools_are_flagged() -> None:
     assert [issue.describe() for issue in issues] == [
         "`bash_output` in `enabled_tools` matches no tool (background processes"
         " follow the `bash` tool)",
-        "`web_search` in `disabled_tools` matches no tool (the web is searched by"
-        " `connector_web_search_web_search`)",
-        "`Web_Fetch` in `disabled_tools` matches no tool (pages are fetched by"
-        " `connector_web_search_open_url`)",
+        "`grep` in `disabled_tools` matches no tool (the agent searches through"
+        " `bash`, which also runs any other command)",
     ]
+
+
+def test_native_web_search_settings_and_filters_raise_no_issue() -> None:
+    assert not _issues({
+        "disabled_tools": ["web_search"],
+        "tools": {
+            "web_search": {
+                "permission": "ask",
+                "model": "mistral-medium-latest",
+                "timeout": 45,
+            }
+        },
+    })
 
 
 @pytest.mark.parametrize("server", ["Web", "-web"])
@@ -201,7 +229,7 @@ def test_tool_filters_naming_an_mcp_tool_are_not_flagged(server: str) -> None:
         VibeConfigSchema,
         [
             ("user-toml", {"mcp_servers": [{"name": server, "transport": "stdio"}]}),
-            ("overrides", {"disabled_tools": ["web_fetch"]}),
+            ("overrides", {"disabled_tools": ["web_search"]}),
         ],
     )
 
@@ -236,6 +264,24 @@ def test_notice_names_the_layer_and_caps_the_list() -> None:
     assert "and 2 more" in message
 
 
+def test_a_config_d_fragment_is_checked_and_named_by_its_file() -> None:
+    issues = find_unused_keys(
+        VibeConfigSchema,
+        [
+            (
+                "user-fragments-toml:tools.toml",
+                {"actiev_model": "x", "disabled_tools": ["grep"]},
+            )
+        ],
+    )
+
+    [message] = notice(issues)
+
+    assert message.startswith("Settings in your config.d/tools.toml that Vibe ignores")
+    assert "did you mean `active_model`" in message
+    assert "`grep` in `disabled_tools` matches no tool" in message
+
+
 @pytest.mark.asyncio
 async def test_unknown_key_warns_and_the_config_still_loads() -> None:
     config = await _supplied({"actiev_model": "x", "api_timeout": 12.0})
@@ -252,12 +298,12 @@ async def test_strict_config_refuses_and_names_every_key() -> None:
         await _supplied({
             "strict_config": True,
             "actiev_model": "x",
-            "tools": {"web_fetch": {"default_timeout": 5}},
+            "tools": {"web_fetch": {"max_content_bytes": 5}},
         })
 
     message = str(raised.value)
     assert "`actiev_model`" in message
-    assert "`tools.web_fetch.default_timeout` has no effect" in message
+    assert "`tools.web_fetch.max_content_bytes` has no effect" in message
 
 
 @pytest.mark.asyncio
@@ -407,7 +453,7 @@ _OLD_DEFAULT_FILE: dict[str, Any] = {
     "tools": {
         "read_file": {"permission": "always", "max_read_bytes": 51200},
         "grep": {"sensitive_patterns": ["**/.env", "**/.env.*"]},
-        "web_fetch": {"user_agent": WebFetchConfig().user_agent},
+        "web_fetch": {"user_agent": LEGACY_CHROME_USER_AGENT},
         "edit": {"fuzzy_threshold": 0.9},
     },
 }

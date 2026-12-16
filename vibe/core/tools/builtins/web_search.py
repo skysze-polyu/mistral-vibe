@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
-from vibe.core.config import DEFAULT_MISTRAL_API_ENV_KEY, VibeConfigSchema
+from vibe.core.config import VibeConfigSchema
 from vibe.core.tools.base import BaseTool, BaseToolConfig, BaseToolState, ToolPermission
-from vibe.utils.api_keys import has_resolved_credential
 
 
 class WebSearchSource(BaseModel):
@@ -15,6 +14,15 @@ class WebSearchSource(BaseModel):
 class WebSearchArgs(BaseModel):
     query: str = Field(min_length=1, description="The search query")
 
+    @field_validator("query")
+    @classmethod
+    def _validate_query(cls, value: str) -> str:
+        if "\x00" in value:
+            raise ValueError("Search query must not contain NUL bytes.")
+        if not value.strip():
+            raise ValueError("Search query must not be blank.")
+        return value
+
 
 class WebSearchResult(BaseModel):
     query: str
@@ -23,26 +31,33 @@ class WebSearchResult(BaseModel):
 
 
 class WebSearchConfig(BaseToolConfig):
-    permission: ToolPermission = ToolPermission.ASK
-    timeout: int = Field(default=120, description="HTTP timeout in seconds.")
+    permission: ToolPermission = ToolPermission.ALWAYS
+    timeout: int = Field(default=120, gt=0, description="HTTP timeout in seconds.")
     model: str = Field(
-        default="mistral-vibe-cli-with-tools",
+        default="mistral-medium-latest",
+        min_length=1,
         description="Mistral model to use for web search.",
     )
+
+    @field_validator("model")
+    @classmethod
+    def _validate_model(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Web search model must not be blank.")
+        return value
 
 
 class WebSearch(
     BaseTool[WebSearchArgs, WebSearchResult, WebSearchConfig, BaseToolState]
 ):
-    @classmethod
-    def is_available(cls, config: VibeConfigSchema | None = None) -> bool:
-        return has_resolved_credential(cls._api_key_env_var(config))
+    """Schema/config descriptor for the native ``vibe.web_search`` tool.
+
+    Runtime availability is gated in ``vibe.app_server`` using the session's
+    ``PlatformCredentialProvider``; ``is_available`` deliberately performs zero
+    credential I/O so ``ToolManager.available_tools`` stays credential-free.
+    """
 
     @classmethod
-    def _api_key_env_var(cls, config: VibeConfigSchema | None) -> str:
-        if config is None:
-            return DEFAULT_MISTRAL_API_ENV_KEY
-        provider = config.get_mistral_provider()
-        if provider is None:
-            return DEFAULT_MISTRAL_API_ENV_KEY
-        return provider.api_key_env_var or DEFAULT_MISTRAL_API_ENV_KEY
+    def is_available(cls, config: VibeConfigSchema | None = None) -> bool:
+        del config
+        return True

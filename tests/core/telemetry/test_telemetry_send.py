@@ -17,6 +17,7 @@ from vibe.core.telemetry.build_metadata import (
     build_request_metadata,
 )
 from vibe.core.telemetry.send import (
+    SkillCounts,
     TelemetryClient,
     config_snapshot,
     send_unified_subagent_tool_call_finished,
@@ -412,7 +413,7 @@ class TestTelemetryClient:
 
         client.send_new_session(
             has_agents_md=True,
-            nb_skills=2,
+            skills=SkillCounts(loaded=2, load_failures=0, by_source={}),
             nb_mcp_servers=1,
             nb_models=3,
             has_outside_workdir_deny=False,
@@ -444,6 +445,29 @@ class TestTelemetryClient:
         assert type(properties["terminal_emulator"]) is str
         _assert_system_metadata(properties, TerminalEmulator.VSCODE)
 
+    def test_send_new_session_counts_skills_by_source_and_those_that_failed(
+        self, telemetry_events: list[dict[str, Any]]
+    ) -> None:
+        config = build_test_vibe_config(enable_telemetry=True)
+        client = TelemetryClient(config_getter=lambda: config)
+
+        client.send_new_session(
+            has_agents_md=False,
+            skills=SkillCounts(
+                loaded=3, load_failures=1, by_source={"local": 2, "registry": 1}
+            ),
+            nb_mcp_servers=0,
+            nb_models=1,
+            has_outside_workdir_deny=False,
+            nb_post_agent_scoped_hooks=0,
+            nb_post_agent_main_hooks=0,
+        )
+
+        properties = telemetry_events[0]["properties"]
+        assert properties["nb_skill_load_failures"] == 1
+        assert properties["nb_skills_local"] == 2
+        assert properties["nb_skills_registry"] == 1
+
     def test_send_new_session_reports_config_without_free_text(
         self, telemetry_events: list[dict[str, Any]]
     ) -> None:
@@ -457,7 +481,7 @@ class TestTelemetryClient:
 
         client.send_new_session(
             has_agents_md=False,
-            nb_skills=0,
+            skills=SkillCounts(loaded=0, load_failures=0, by_source={}),
             nb_mcp_servers=0,
             nb_models=1,
             has_outside_workdir_deny=False,
@@ -507,7 +531,7 @@ class TestTelemetryClient:
 
         client.send_new_session(
             has_agents_md=False,
-            nb_skills=0,
+            skills=SkillCounts(loaded=0, load_failures=0, by_source={}),
             nb_mcp_servers=0,
             nb_models=1,
             has_outside_workdir_deny=True,
@@ -1062,13 +1086,10 @@ class TestTelemetryClient:
     async def test_cli_connection_selection_attaches_auth_mechanism_and_source(
         self, monkeypatch: pytest.MonkeyPatch, mechanism: str, source: str
     ) -> None:
+        from tests.conftest import forget_env_value_origin
         from vibe.app_server._connection_protocol import ClientInfo
         from vibe.app_server._credential_selection import ConnectionCredentialSelection
-        from vibe.core.config import (
-            EnvValueOrigin,
-            forget_env_value_origin,
-            record_env_value_origin,
-        )
+        from vibe.core.config import EnvValueOrigin, record_env_value_origin
         from vibe.setup.auth._auth_mechanism import AuthMechanism, AuthMechanismSource
         from vibe.setup.auth._oidc_tenant import OidcTenantResolver
 
@@ -1078,6 +1099,13 @@ class TestTelemetryClient:
         config = build_test_vibe_config(enable_telemetry=True)
         env_key = config.get_active_provider().api_key_env_var
         if mechanism == "api_key":
+            # Loaded from $VIBE_HOME/.env at start, which still holds it.
+            from vibe.core.paths import GLOBAL_ENV_FILE
+
+            GLOBAL_ENV_FILE.path.parent.mkdir(parents=True, exist_ok=True)
+            GLOBAL_ENV_FILE.path.write_text(
+                f"{env_key}=sk-cli-secret\n", encoding="utf-8"
+            )
             monkeypatch.setenv(env_key, "sk-cli-secret")
             record_env_value_origin(
                 env_key, "sk-cli-secret", EnvValueOrigin.VIBE_HOME_ENV_FILE
@@ -1131,7 +1159,7 @@ class TestTelemetryClient:
         try:
             client.send_new_session(
                 has_agents_md=False,
-                nb_skills=0,
+                skills=SkillCounts(loaded=0, load_failures=0, by_source={}),
                 nb_mcp_servers=0,
                 nb_models=1,
                 has_outside_workdir_deny=False,
@@ -1351,3 +1379,108 @@ class TestTelemetryClient:
 
         client = TelemetryClient(config_getter=_raise_config_error)
         assert client.is_active() is False
+
+    def test_send_manual_shell_done_payload(
+        self, telemetry_events: list[dict[str, Any]]
+    ) -> None:
+        config = build_test_vibe_config(enable_telemetry=True)
+        client = TelemetryClient(
+            config_getter=lambda: config,
+            session_id_getter=lambda: "sess-123",
+            harness_backend=ExperimentSurface.UNIFIED,
+        )
+
+        client.send_manual_shell_done(
+            status="success",
+            is_exit_nonzero=False,
+            command_environment="unix",
+            duration_ms=42,
+        )
+        client.send_manual_shell_done(
+            status="error",
+            error_type="nonzero_exit",
+            is_exit_nonzero=True,
+            command_environment="git_bash",
+            duration_ms=120,
+        )
+
+        assert len(telemetry_events) == 2
+        assert telemetry_events[0]["event_name"] == "vibe.command.done"
+        assert telemetry_events[0]["properties"] == {
+            **_expected_system_metadata(),
+            "session_id": "sess-123",
+            "harness_backend": "unified",
+            "command_kind": "manual_shell",
+            "status": "success",
+            "is_exit_nonzero": False,
+            "command_environment": "unix",
+            "duration_ms": 42,
+        }
+        assert "error_type" not in telemetry_events[0]["properties"]
+
+        assert telemetry_events[1]["event_name"] == "vibe.command.done"
+        assert telemetry_events[1]["properties"]["status"] == "error"
+        assert telemetry_events[1]["properties"]["error_type"] == "nonzero_exit"
+        assert telemetry_events[1]["properties"]["is_exit_nonzero"] is True
+        assert telemetry_events[1]["properties"]["command_environment"] == "git_bash"
+        assert telemetry_events[1]["properties"]["duration_ms"] == 120
+
+    @pytest.mark.asyncio
+    async def test_send_manual_shell_done_posts_wire_body_and_respects_opt_out(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            TelemetryClient, "send_telemetry_event", _original_send_telemetry_event
+        )
+        monkeypatch.setenv("MISTRAL_API_KEY", "sk-manual-shell-test")
+        posted: list[dict[str, Any]] = []
+
+        async def _fake_post(_url: str, *, json: dict[str, Any], **_kwargs: Any) -> Any:
+            posted.append(json)
+            return MagicMock(status_code=201)
+
+        disabled_client = TelemetryClient(
+            config_getter=lambda: build_test_vibe_config(enable_telemetry=False),
+            session_id_getter=lambda: "sess-off",
+        )
+        disabled_client._client = MagicMock()
+        disabled_client._client.post = _fake_post
+        disabled_client._client.aclose = AsyncMock()
+        disabled_client.send_manual_shell_done(
+            status="success",
+            is_exit_nonzero=False,
+            command_environment="unix",
+            duration_ms=5,
+        )
+        await disabled_client.aclose()
+        assert posted == []
+
+        enabled_client = TelemetryClient(
+            config_getter=lambda: build_test_vibe_config(enable_telemetry=True),
+            session_id_getter=lambda: "sess-on",
+            harness_backend=ExperimentSurface.UNIFIED,
+        )
+        enabled_client._client = MagicMock()
+        enabled_client._client.post = _fake_post
+        enabled_client._client.aclose = AsyncMock()
+        enabled_client.send_manual_shell_done(
+            status="cancelled",
+            is_exit_nonzero=None,
+            command_environment="cmd",
+            duration_ms=9,
+        )
+        await enabled_client.aclose()
+
+        assert len(posted) == 1
+        assert set(posted[0].keys()) == {"event", "properties"}
+        assert posted[0]["event"] == "vibe.command.done"
+        props = posted[0]["properties"]
+        assert props["session_id"] == "sess-on"
+        assert props["command_kind"] == "manual_shell"
+        assert props["status"] == "cancelled"
+        assert props["is_exit_nonzero"] is None
+        assert props["command_environment"] == "cmd"
+        assert props["duration_ms"] == 9
+        assert "error_type" not in props
+        for forbidden in ("customer_uuid", "user_uuid", "workspace_uuid", "command"):
+            assert forbidden not in props

@@ -8,6 +8,7 @@ use vibe_rs::app::{App, Status};
 use vibe_rs::collapsed_pastes::CollapsedPastes;
 use vibe_rs::completion_manager::plugin_entries::{self, Loaded, Plugin, ReadState};
 use vibe_rs::completion_manager::Origin;
+use vibe_rs::input_modes::InputMode;
 use vibe_rs::message_queue::{self as mq, Prompt, QueueItem};
 use vibe_rs::{display_content, plugin_mention};
 
@@ -102,6 +103,14 @@ async fn a_glued_at_a_path_another_session_or_a_reload_offers_no_plugin() {
 }
 
 #[tokio::test]
+async fn a_shell_command_offers_no_plugin() {
+    let mut app = app_with_plugins();
+    app.chat_input.mode = InputMode::Bash;
+    type_text(&mut app, "ls @dev");
+    assert!(!labels(&app).contains(&"@devtools"));
+}
+
+#[tokio::test]
 async fn accepting_inserts_a_chip_one_backspace_removes() {
     let mut app = app_with_plugins();
     type_text(&mut app, "ask @dev");
@@ -159,10 +168,11 @@ fn display_content_marks_pastes_then_chip_plugins() {
 #[test]
 fn the_transcript_marks_each_marked_plugin() {
     let display = json!({"content": [{"type": "vibe.plugin_mention", "name": "devtools"}]});
-    let rendered = display_content::render("ask @devtools, @devtools now @docs", Some(&display));
+    let rendered = display_content::render("ask @devtools, @devtools now @docs", Some(&display), 0);
     assert_eq!(rendered.marks.len(), 1);
     assert_eq!(rendered.marks[0], 15..24);
-    let segments: Vec<_> = rendered.lines().next().unwrap();
+    let runs = rendered.lines().next().unwrap();
+    let segments: Vec<_> = runs.iter().map(|run| (run.text, run.marked)).collect();
     assert_eq!(
         segments,
         [
@@ -171,9 +181,24 @@ fn the_transcript_marks_each_marked_plugin() {
             (" now @docs", false)
         ]
     );
-    assert!(display_content::render("ask @devtools", None)
+    assert!(display_content::render("ask @devtools", None, 0)
         .marks
         .is_empty());
+}
+
+#[test]
+fn a_mention_inside_a_paste_shown_in_full_stays_plain() {
+    let pasted = "log: @devtools failed";
+    let text = format!("ask @devtools about {pasted}");
+    let mut pastes = CollapsedPastes::default();
+    pastes.remember(Arc::from(pasted));
+    let display = display_content::build(&pastes, &text, &names(&["devtools"]));
+
+    let rendered = display_content::render(&text, display.as_ref(), 1);
+
+    assert_eq!(rendered.text, text);
+    assert_eq!(rendered.marks.len(), 1);
+    assert_eq!(rendered.marks[0], 4..13);
 }
 
 #[test]
@@ -200,7 +225,7 @@ fn editing_a_queued_prompt_restores_its_chips() {
         ..queued("m1", "fix @docs now")
     });
     assert!(mq::enter(&mut app));
-    mq::edit_selected(&mut app);
+    mq::edit_selected(&mut app, &stub());
 
     assert_eq!(app.chat_input.input, "fix @docs now");
     assert_eq!(app.chat_input.plugin_chips(), names(&["docs"]));
@@ -328,6 +353,6 @@ fn a_resumed_queue_keeps_its_plugins_for_the_next_edit() {
 
     assert!(mq::enter(&mut app));
     mq::select_older(&mut app);
-    mq::edit_selected(&mut app);
+    mq::edit_selected(&mut app, &stub());
     assert_eq!(app.chat_input.plugin_chips(), names(&["docs"]));
 }

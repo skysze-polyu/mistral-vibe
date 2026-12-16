@@ -9,6 +9,8 @@ from __future__ import annotations
 from importlib import metadata
 import os
 from pathlib import Path
+import subprocess
+import sys
 
 import mistralai.vibe.harness.core._native as target_runtime_native
 
@@ -24,6 +26,14 @@ def main() -> None:
     }
     if "mistralai-vibe-local-harness" in installed_distributions:
         raise RuntimeError("standalone Harness distribution is installed")
+
+    license_files = {
+        file.name
+        for file in metadata.distribution("mistral-vibe").files or []
+        if file.parent.name == "licenses"
+    }
+    if not {"LICENSE", "NOTICE"} <= license_files:
+        raise RuntimeError(f"license files are missing: {sorted(license_files)}")
 
     native_path = Path(harness_native.__file__ or "")
     if not native_path.is_file():
@@ -56,6 +66,15 @@ def main() -> None:
         f"{target_native_path.name}"
     )
     print(f"Rust CLI: {rust_cli_path.name}")
+
+    from vibe._thread_stack import interpreter_uses_musl
+
+    if interpreter_uses_musl():
+        subprocess.run(
+            [sys.executable, str(Path(__file__).with_name("vibe-musl-turn-smoke.py"))],
+            check=True,
+            timeout=210,
+        )
 
 
 if __name__ == "__main__":

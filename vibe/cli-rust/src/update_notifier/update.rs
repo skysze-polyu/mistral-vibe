@@ -4,11 +4,13 @@ use std::process::Stdio;
 
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+use tokio::sync::watch;
 
 use super::cache::{UpdateCache, UpdateCacheRepository};
 use super::gateway::{
     default_gateway_message, Update, UpdateGateway, UpdateGatewayError, UpdateSource,
 };
+use super::progress::UpdateProgress;
 use super::version::parse_version;
 use crate::utils::tls::apply_uv_tls_trust;
 
@@ -20,7 +22,7 @@ const UPDATE_COMMANDS: [&str; 2] = ["uv tool upgrade mistral-vibe", "brew upgrad
 
 /// The package the evidence words must name, so another line of the captured
 /// output cannot pose as an upgrade.
-const PROJECT_PACKAGE: &str = "mistral-vibe";
+pub(super) const PROJECT_PACKAGE: &str = "mistral-vibe";
 
 /// A newer version the gateway or the cache reports.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,26 +106,38 @@ pub fn entry_answer_source(cache: &UpdateCache) -> Option<&str> {
 /// install wrote the previous one. A write that cannot persist is logged,
 /// never surfaced, so the check's answer survives a read-only or malformed
 /// `cache.toml`.
-fn write_update_cache<R: UpdateCacheRepository>(
+async fn write_update_cache<R: UpdateCacheRepository>(
     repository: &R,
     version: &str,
     now: i64,
     source: UpdateSource,
 ) {
-    if let Err(err) = repository.modify(&mut |cache| {
-        Some(UpdateCache {
-            latest_version: version.to_owned(),
-            stored_at_timestamp: now,
-            seen_whats_new_version: cache
-                .as_ref()
-                .and_then(|cache| cache.seen_whats_new_version.clone()),
-            dismissed_version: cache
-                .as_ref()
-                .and_then(|cache| cache.dismissed_version.clone()),
-            source: Some(source.as_str().to_owned()),
-            source_stored_at: Some(now),
-        })
-    }) {
+    let mut retrying = false;
+    let result = crate::utils::cache_store::retry_on_contention(|| {
+        // A timestamp tie cannot tell us which result arrived while we waited.
+        let keep_tie = std::mem::replace(&mut retrying, true);
+        std::future::ready(repository.modify(&mut |cache| {
+            if cache.as_ref().is_some_and(|cache| {
+                cache.stored_at_timestamp > now || (keep_tie && cache.stored_at_timestamp == now)
+            }) {
+                return None;
+            }
+            Some(UpdateCache {
+                latest_version: version.to_owned(),
+                stored_at_timestamp: now,
+                seen_whats_new_version: cache
+                    .as_ref()
+                    .and_then(|cache| cache.seen_whats_new_version.clone()),
+                dismissed_version: cache
+                    .as_ref()
+                    .and_then(|cache| cache.dismissed_version.clone()),
+                source: Some(source.as_str().to_owned()),
+                source_stored_at: Some(now),
+            })
+        }))
+    })
+    .await;
+    if let Err(err) = result {
         tracing::debug!(%err, "Failed to write the update cache");
     }
 }
@@ -160,14 +174,14 @@ pub async fn get_update_if_available<G: UpdateGateway, R: UpdateCacheRepository>
     let update = match fetched {
         Ok(update) => update,
         Err(error) => {
-            write_update_cache(repository, current_version, now, source);
+            write_update_cache(repository, current_version, now, source).await;
             return Err(UpdateError {
                 message: describe_gateway_error(&error),
             });
         }
     };
     let Some(update) = update else {
-        write_update_cache(repository, current_version, now, source);
+        write_update_cache(repository, current_version, now, source).await;
         return Ok(None);
     };
     let Some(latest) = parse_version(&update.latest_version) else {
@@ -175,10 +189,10 @@ pub async fn get_update_if_available<G: UpdateGateway, R: UpdateCacheRepository>
     };
     let current = parse_version(current_version);
     if current.is_some_and(|current| latest <= current) {
-        write_update_cache(repository, current_version, now, source);
+        write_update_cache(repository, current_version, now, source).await;
         return Ok(None);
     }
-    write_update_cache(repository, &update.latest_version, now, source);
+    write_update_cache(repository, &update.latest_version, now, source).await;
     Ok(Some(UpdateAvailability {
         latest_version: update.latest_version,
         should_notify: true,
@@ -222,18 +236,25 @@ pub struct PendingUpdate {
 /// leaving the local segment cached re-prompts on every launch while the
 /// entry is still inside the TTL. A no-op for any other version, and for a
 /// cache that has already moved on from this offer.
-pub fn record_revision_upgrade<R: UpdateCacheRepository>(repository: &R, latest_version: &str) {
+pub async fn record_revision_upgrade<R: UpdateCacheRepository>(
+    repository: &R,
+    latest_version: &str,
+) {
     let Some(installed) = revision_base(latest_version) else {
         return;
     };
-    if let Err(err) = repository.modify(&mut |cache| {
-        let mut cache = cache?;
-        if cache.latest_version != latest_version {
-            return None;
-        }
-        cache.latest_version = installed.to_owned();
-        Some(cache)
-    }) {
+    let result = crate::utils::cache_store::retry_on_contention(|| {
+        std::future::ready(repository.modify(&mut |cache| {
+            let mut cache = cache?;
+            if cache.latest_version != latest_version {
+                return None;
+            }
+            cache.latest_version = installed.to_owned();
+            Some(cache)
+        }))
+    })
+    .await;
+    if let Err(err) = result {
         tracing::debug!(%err, "Failed to record the installed revision");
     }
 }
@@ -249,13 +270,17 @@ fn revision_base(version: &str) -> Option<&str> {
 
 /// A no-op without a stored cache. A write that cannot persist is logged
 /// here, since this is the only production caller.
-pub fn mark_update_as_dismissed<R: UpdateCacheRepository>(repository: &R, version: &str) {
-    if let Err(err) = repository.modify(&mut |cache| {
-        cache.map(|cache| UpdateCache {
-            dismissed_version: Some(version.to_owned()),
-            ..cache
-        })
-    }) {
+pub async fn mark_update_as_dismissed<R: UpdateCacheRepository>(repository: &R, version: &str) {
+    let result = crate::utils::cache_store::retry_on_contention(|| {
+        std::future::ready(repository.modify(&mut |cache| {
+            cache.map(|cache| UpdateCache {
+                dismissed_version: Some(version.to_owned()),
+                ..cache
+            })
+        }))
+    })
+    .await;
+    if let Err(err) = result {
         tracing::debug!(%err, "Failed to persist dismissed update");
     }
 }
@@ -266,10 +291,17 @@ pub fn mark_update_as_dismissed<R: UpdateCacheRepository>(repository: &R, versio
 /// `terminate` is set, the running command is asked to stop gently and the
 /// remaining ones are skipped.
 pub async fn do_update(
-    terminate: &tokio::sync::watch::Receiver<bool>,
+    terminate: &watch::Receiver<bool>,
+    progress: &watch::Sender<UpdateProgress>,
 ) -> Vec<UpdateCommandOutcome> {
     run_update_commands(UPDATE_COMMANDS, |command| {
-        spawn_update_command(command.to_owned(), terminate.clone())
+        progress.send_if_modified(|current| current.start(command));
+        let run = spawn_update_command(command.to_owned(), terminate.clone(), progress.clone());
+        async move {
+            let outcome = run.await;
+            progress.send_if_modified(|current| current.finish(outcome.succeeded));
+            outcome
+        }
     })
     .await
 }
@@ -363,29 +395,36 @@ fn version_after_arrow(line: &str) -> Option<String> {
     parse_version(token).is_some().then(|| token.to_owned())
 }
 
-/// Why no upgrade happened, for the single failure line: a no-op command's
-/// own summary explains the real cause (nothing newer available) better
-/// than a second manager's install error, so prefer it; then a failed
-/// command's first line; then the fallback. The offer's own manager's line
-/// wins over both, so a leftover install's no-op cannot mask the failure
-/// of the command that matters.
+/// Why no upgrade happened: a no-op command's own summary explains the real
+/// cause (nothing newer available) better than a second manager's install
+/// error, so prefer it; then a failed command's reason; then the fallback.
+/// The offer's own manager's reason wins over both, so a leftover install's
+/// no-op cannot mask the failure of the command that matters.
 pub fn not_updated_reason(outcomes: &[UpdateCommandOutcome], source: UpdateSource) -> String {
-    if let Some(line) =
-        own_outcome(outcomes, source).and_then(|outcome| outcome.output.lines().next())
-    {
-        return line.to_owned();
+    if let Some(reason) = own_outcome(outcomes, source).and_then(output_reason) {
+        return reason;
     }
-    for outcome in outcomes.iter().filter(|outcome| outcome.succeeded) {
-        if let Some(line) = outcome.output.lines().next() {
-            return line.to_owned();
-        }
-    }
-    for outcome in outcomes.iter().filter(|outcome| !outcome.succeeded) {
-        if let Some(line) = outcome.output.lines().next() {
-            return line.to_owned();
-        }
-    }
-    "no update command reported an upgrade".to_owned()
+    let succeeded = outcomes.iter().filter(|outcome| outcome.succeeded);
+    let failed = outcomes.iter().filter(|outcome| !outcome.succeeded);
+    succeeded
+        .chain(failed)
+        .find_map(output_reason)
+        .unwrap_or_else(|| "no update command reported an upgrade".to_owned())
+}
+
+/// A manager's error block (uv's `error:` with its `cause:` lines, brew's
+/// `Error:`), else its last line: download progress comes first and explains nothing.
+fn output_reason(outcome: &UpdateCommandOutcome) -> Option<String> {
+    let lines: Vec<&str> = outcome
+        .output
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let start = lines
+        .iter()
+        .position(|line| line.trim_start().to_lowercase().starts_with("error"))
+        .or(lines.len().checked_sub(1))?;
+    Some(lines[start..].join("\n"))
 }
 
 /// The manager a command speaks for, from its command line: the offer's own
@@ -445,7 +484,8 @@ pub fn plain_output_env(command: &mut Command) -> &mut Command {
 /// child's environment and cancellation.
 pub async fn spawn_update_command(
     command: String,
-    mut terminate: tokio::sync::watch::Receiver<bool>,
+    mut terminate: watch::Receiver<bool>,
+    progress: watch::Sender<UpdateProgress>,
 ) -> UpdateCommandOutcome {
     // Once cancellation was requested, no further command is started. The
     // borrow also marks the current value seen, so `changed()` below fires
@@ -492,7 +532,7 @@ pub async fn spawn_update_command(
             };
         }
     };
-    wait_update_command(command, child, &mut terminate).await
+    wait_update_command(command, child, &mut terminate, progress).await
 }
 
 /// Wait out one spawned update command, draining its pipes and honoring a
@@ -503,10 +543,16 @@ pub async fn spawn_update_command(
 async fn wait_update_command(
     command: String,
     mut child: tokio::process::Child,
-    terminate: &mut tokio::sync::watch::Receiver<bool>,
+    terminate: &mut watch::Receiver<bool>,
+    progress: watch::Sender<UpdateProgress>,
 ) -> UpdateCommandOutcome {
-    let stdout = crate::work::spawn_daemon(read_pipe(child.stdout.take(), terminate.clone()));
-    let stderr = crate::work::spawn_daemon(read_pipe(child.stderr.take(), terminate.clone()));
+    let stdout = crate::work::spawn_daemon(read_pipe(
+        child.stdout.take(),
+        terminate.clone(),
+        progress.clone(),
+    ));
+    let stderr =
+        crate::work::spawn_daemon(read_pipe(child.stderr.take(), terminate.clone(), progress));
     let status = tokio::select! {
         status = child.wait() => status,
         changed = terminate.changed() => {
@@ -522,11 +568,17 @@ async fn wait_update_command(
     let stdout = stdout.await.unwrap_or_default();
     let stderr = stderr.await.unwrap_or_default();
     match status {
-        Ok(status) => UpdateCommandOutcome {
-            succeeded: status.success(),
-            output: combine_command_output(&stdout, &stderr),
-            command,
-        },
+        Ok(status) => {
+            let output = combine_command_output(&stdout, &stderr);
+            if !status.success() {
+                tracing::warn!(%status, command, output, "update command failed");
+            }
+            UpdateCommandOutcome {
+                succeeded: status.success(),
+                output,
+                command,
+            }
+        }
         Err(err) => {
             tracing::warn!(%err, command, "update command failed to report a status");
             UpdateCommandOutcome {
@@ -546,9 +598,11 @@ async fn wait_update_command(
 /// bounded by `TERMINATED_PIPE_DRAIN` and whatever was read so far is kept.
 async fn read_pipe<P: tokio::io::AsyncRead + Unpin>(
     pipe: Option<P>,
-    mut terminate: tokio::sync::watch::Receiver<bool>,
+    mut terminate: watch::Receiver<bool>,
+    progress: watch::Sender<UpdateProgress>,
 ) -> Vec<u8> {
     let mut buffer = Vec::new();
+    let mut reported = 0;
     let Some(mut pipe) = pipe else { return buffer };
     // A fresh clone reports the current value as a change; mark it seen so
     // `changed()` only fires on a real request.
@@ -580,10 +634,30 @@ async fn read_pipe<P: tokio::io::AsyncRead + Unpin>(
         };
         match read {
             Some(Ok(0)) | Some(Err(_)) | None => break,
-            Some(Ok(n)) => buffer.extend_from_slice(&chunk[..n]),
+            Some(Ok(n)) => {
+                let scanned = buffer.len();
+                buffer.extend_from_slice(&chunk[..n]);
+                report_lines(&buffer, scanned, &mut reported, &progress);
+            }
         }
     }
     buffer
+}
+
+/// Feed the progress every line ending in the bytes read from `scanned` on, `\r` redraws included.
+fn report_lines(
+    buffer: &[u8],
+    scanned: usize,
+    reported: &mut usize,
+    progress: &watch::Sender<UpdateProgress>,
+) {
+    for (end, byte) in buffer.iter().enumerate().skip(scanned) {
+        if matches!(byte, b'\n' | b'\r') {
+            let line = String::from_utf8_lossy(&buffer[*reported..end]);
+            progress.send_if_modified(|current| current.observe(&line));
+            *reported = end + 1;
+        }
+    }
 }
 
 /// How long a terminated command's pipes are still drained for the outcome

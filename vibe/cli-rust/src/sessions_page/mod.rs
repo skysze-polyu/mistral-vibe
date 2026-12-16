@@ -43,6 +43,8 @@ pub const MAX_SESSIONS: usize = 5000;
 pub enum Trigger {
     #[default]
     Left,
+    /// The footer's `← sessions` button, which opens the page as Left does.
+    Footer,
     SessionsCommand,
     ResumeCommand,
     Startup,
@@ -52,6 +54,7 @@ impl Trigger {
     pub fn name(self) -> &'static str {
         match self {
             Self::Left => "left",
+            Self::Footer => "footer",
             Self::SessionsCommand => "sessions_command",
             Self::ResumeCommand => "resume_command",
             Self::Startup => "startup",
@@ -80,6 +83,8 @@ pub struct SessionsPage {
     pub rename: Option<rename::Rename>,
     /// A request that owns the page until it answers (open, new).
     pub busy: Option<String>,
+    /// Sessions whose `u` the server has not answered yet: another `u` on them is ignored.
+    pub marking: HashSet<String>,
     /// Numbers each open and new: an answer for an older one is dropped.
     pub ticket: u64,
     pub preview: Preview,
@@ -97,11 +102,13 @@ pub struct SessionsPage {
     pub header_folds: crate::selection::Folds,
     /// The list request generation; a late page from an older open is dropped.
     pub generation: u64,
-    /// Sessions whose lease another process holds.
-    pub locked: HashSet<String>,
+    /// Sessions whose lease another process holds, or another client of the shared app server, with its label.
+    pub locked: leases::Locks,
     pub lease_notified: HashSet<String>,
     pub lease_ended: bool,
     pub subscribed: bool,
+    /// The lease subscribe generation; the answer to a subscribe a resync replaced is dropped.
+    pub lease_watch: u64,
     /// Opened before the app server was ready: the list loads once it is.
     pub awaiting_server: bool,
     /// A session switch the page handed to the conversation view, still loading.
@@ -128,7 +135,12 @@ pub enum Event {
         generation: u64,
         message: String,
     },
-    Leases(HashSet<String>),
+    /// The answer to lease subscribe number `watch`; `held` is `None` when a renewed watch
+    /// failed: the known locks stay until the next page load subscribes again.
+    Leases {
+        watch: u64,
+        held: Option<leases::Locks>,
+    },
     Preview(preview::Event),
     Action(actions::Event),
 }
@@ -136,9 +148,10 @@ pub enum Event {
 /// Open the page on the listing and place it was left on, refreshing it; the
 /// current session stays attached underneath.
 pub fn open(app: &mut App, client: &Arc<Client>, trigger: Trigger) {
-    // The server is opening a session the page picked: the page waits for it
-    // rather than leave the server on a session the screen no longer shows.
-    if switching(app) {
+    // The server is opening a session the page picked or a `/clear` replaces:
+    // the page waits for it rather than leave the server on a session the
+    // screen no longer shows.
+    if switching(app) || crate::commands::clear::in_flight(app) {
         return;
     }
     let page = &mut app.sessions_page;
@@ -262,7 +275,15 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: Event) {
                 crate::notices::inline(app, crate::app::Severity::Error, &message);
             }
         }
-        Event::Leases(snapshot) => leases::apply_snapshot(app, snapshot),
+        // A later resync subscribed again: this answer may predate what its renewal dropped.
+        Event::Leases { watch, .. } if watch != app.sessions_page.lease_watch => {}
+        Event::Leases {
+            held: Some(snapshot),
+            ..
+        } => leases::apply_snapshot(app, snapshot),
+        // The renewed watch failed, and the server cancelled the old one with it: no update
+        // comes until the next page load subscribes again.
+        Event::Leases { held: None, .. } => app.sessions_page.subscribed = false,
         Event::Preview(event) => preview::apply_event(app, event),
         Event::Action(event) => actions::apply_event(app, client, event),
     }

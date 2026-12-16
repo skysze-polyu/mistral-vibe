@@ -106,7 +106,9 @@ fn rows(app: &mut App, width: u16, max_rows: u16) -> ApprovalRows {
         )
     };
     let title_style = theme::text(theme::warning()).add_modifier(Modifier::BOLD);
-    let help = super::hint_line::lines(HELP, width);
+    // Navigation mode over the box shows its own keys instead.
+    let nav = crate::rail::nav::hints(app);
+    let help = super::hint_line::lines(nav.as_deref().unwrap_or(HELP), width);
     let reserved = options.len() + 2 + help.len();
     let title_limit = (max_rows as usize).saturating_sub(reserved);
     let title =
@@ -133,6 +135,7 @@ fn rows(app: &mut App, width: u16, max_rows: u16) -> ApprovalRows {
     let mut detail_rows = detail::window(
         &callback.detail.effect,
         app.approval.detail_preview.as_ref(),
+        callback.detail.reason.as_deref(),
         detail_width,
         detail_scroll,
         detail_capacity,
@@ -144,6 +147,7 @@ fn rows(app: &mut App, width: u16, max_rows: u16) -> ApprovalRows {
         detail_rows = detail::window(
             &callback.detail.effect,
             app.approval.detail_preview.as_ref(),
+            callback.detail.reason.as_deref(),
             width.saturating_sub(u16::from(scrollbar)),
             detail_scroll,
             detail_capacity,

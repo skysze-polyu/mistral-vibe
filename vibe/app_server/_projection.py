@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple
 if TYPE_CHECKING:
     from vibe.core.platform_auth import PlatformCredentialFactory
 
+from vibe.app_server._goal_cost import ModelRates
 from vibe.app_server._skill_toggles import SkillToggles
 from vibe.app_server.config import (
     AudioProviderView,
@@ -40,10 +41,12 @@ from vibe.core.config import (
     VibeConfigSchema,
 )
 from vibe.core.config._self_hosted import crash_reports_allowed
-from vibe.core.config.layers.admin import AdminConfigLayer
+from vibe.core.config._shared_app_server import SHARED_APP_SERVER_KEY
+from vibe.core.config.layers.admin import ENFORCED_LAYERS, AdminConfigLayer
 from vibe.core.config.layers.agent_profile import AgentProfileLayer
 from vibe.core.config.layers.default import DefaultConfigLayer
 from vibe.core.config.layers.environment import EnvironmentLayer
+from vibe.core.config.layers.managed import LocalManagedConfigLayer
 from vibe.core.config.layers.model_catalog import ModelCatalogLayer
 from vibe.core.config.layers.overrides import OverridesLayer
 from vibe.core.config.layers.project import ProjectConfigLayer
@@ -52,8 +55,7 @@ from vibe.core.config.orchestrator import ConfigOrchestrator
 from vibe.core.log_reader import PaginatedLogs
 from vibe.core.skills.models import InstalledSkill, SkillInfo, SkillScope, SkillSource
 from vibe.core.types import Backend
-from vibe.utils.api_keys import resolve_api_key
-from vibe.utils.keyring import keyring_read_failure
+from vibe.utils.api_keys import keyring_read_problem, resolve_api_key
 
 
 class Selection(NamedTuple):
@@ -75,6 +77,7 @@ class _RouteFacts(NamedTuple):
 # layer's values win is the merge's call.
 _MODEL_SOURCES: tuple[tuple[str, ModelSource], ...] = (
     (AdminConfigLayer.NAME, "admin"),
+    (LocalManagedConfigLayer.NAME, "admin"),
     (ModelCatalogLayer.NAME, "catalog"),
     (ProjectConfigLayer.NAME, "project"),
     (AgentProfileLayer.NAME, "project"),
@@ -156,6 +159,10 @@ def project_config_view(
         experimental_enable_registry_skills=config.experimental_enable_registry_skills,
         enable_pr_monitoring=config.enable_pr_monitoring,
         experimental_enable_storage_usage=config.experimental_enable_storage_usage,
+        experimental_shared_app_server=config.experimental_shared_app_server,
+        experimental_shared_app_server_enforced=(
+            config.origin_of(SHARED_APP_SERVER_KEY) in ENFORCED_LAYERS
+        ),
         models=[
             _project_model_config(
                 model,
@@ -292,6 +299,7 @@ def _project_model_config(
             else ModelRequirementView(kind=model.requires.kind)
         ),
         missing_api_key=missing_api_key,
+        cost_budget_available=ModelRates.of(model).priced,
     )
 
 
@@ -314,9 +322,10 @@ def _missing_api_key(
     env_var = provider.api_key_env_var
     if not env_var or resolve_api_key(env_var) is not None:
         return None
-    # A keyring that failed to answer may hold the key: the turn error asks to
-    # unlock it, and a prompt would only store a second copy.
-    if keyring_read_failure(env_var) is not None:
+    # A keyring that failed to answer, or has not answered yet, may hold the
+    # key: the turn error asks to unlock it, and a prompt would only store a
+    # second copy.
+    if keyring_read_problem(env_var) is not None:
         return None
     return MissingApiKeyView(provider=provider.name, env_var=env_var)
 

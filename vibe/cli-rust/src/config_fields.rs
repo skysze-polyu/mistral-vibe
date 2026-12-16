@@ -12,6 +12,7 @@ pub struct ConfigField {
     pub path: String,
     pub raw_value: Value,
     pub kind: String,
+    /// False when the admin config sets the value: `/config` shows it read-only.
     pub writable: bool,
     pub overridden: bool,
     pub enum_choices: Vec<String>,
@@ -97,7 +98,9 @@ fn field(wire: WireField) -> ConfigField {
         .map(|item| (item.layer, item.value))
         .collect();
     ConfigField {
-        writable: layers.first().is_none_or(|(layer, _)| layer != "admin"),
+        writable: layers
+            .first()
+            .is_none_or(|(layer, _)| !matches!(layer.as_str(), "admin" | "managed-toml")),
         overridden: layers.iter().any(|(layer, _)| layer != "default"),
         name: wire.name,
         popular: wire.popular,

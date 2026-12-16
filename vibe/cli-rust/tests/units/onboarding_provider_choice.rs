@@ -7,16 +7,17 @@ use vibe_rs::setup::wizard::{self, screens, Action, OnboardingState, Screen};
 use super::onboarding_screens::keys::{down, enter, esc, type_into};
 use super::onboarding_seed::status;
 
-fn litellm_status() -> SetupStatus {
+fn custom_status() -> SetupStatus {
     let mistral = status::default_status();
     SetupStatus {
         provider: ProviderView {
-            name: "litellm".into(),
+            name: "custom-provider".into(),
             api_base: "http://localhost:4000/v1".into(),
-            api_key_env_var: "LITELLM_API_KEY".into(),
+            api_key_env_var: "CUSTOM_API_KEY".into(),
             browser_auth_base_url: None,
             browser_auth_api_base_url: None,
             browser_auth_allow_origin_rewrite: false,
+            allow_mistral_api_key_setup: None,
         },
         supports_browser_sign_in: false,
         mistral_provider: Some(mistral.provider.clone()),
@@ -29,7 +30,7 @@ fn seeded(offers_provider_choice: bool) -> OnboardingState {
         offers_provider_choice,
         ..OnboardingState::default()
     };
-    wizard::seed(&mut state, &litellm_status());
+    wizard::seed(&mut state, &custom_status());
     state.screen = Screen::ThemeSelection;
     state
 }
@@ -46,7 +47,7 @@ fn other_rounds_keep_the_active_provider_api_key_only() {
     let mut state = seeded(false);
     screens::handle_key(&mut state, enter());
     assert_eq!(state.screen, Screen::ApiKey);
-    assert_eq!(state.context.provider.name, "litellm");
+    assert_eq!(state.context.provider.name, "custom-provider");
 }
 
 #[test]
@@ -72,7 +73,7 @@ fn choosing_the_active_provider_asks_for_its_api_key() {
     screens::handle_key(&mut state, down());
     screens::handle_key(&mut state, enter());
     assert_eq!(state.screen, Screen::ApiKey);
-    assert_eq!(state.context.provider.name, "litellm");
+    assert_eq!(state.context.provider.name, "custom-provider");
     assert!(!state.context.supports_browser_sign_in);
 }
 
@@ -107,7 +108,7 @@ fn a_key_typed_for_mistral_is_not_submitted_for_the_other_provider() {
 
     screens::handle_key(&mut state, down());
     screens::handle_key(&mut state, enter());
-    assert_eq!(state.context.provider.name, "litellm");
+    assert_eq!(state.context.provider.name, "custom-provider");
     assert!(screens::handle_key(&mut state, enter()).is_none());
 }
 
@@ -119,7 +120,7 @@ fn choosing_mistral_on_a_configured_console_still_resolves_the_tenant() {
     };
     let status = SetupStatus {
         mistral_sign_in_urls_derived: true,
-        ..litellm_status()
+        ..custom_status()
     };
     wizard::seed(&mut state, &status);
     state.screen = Screen::ProviderChoice;
@@ -130,7 +131,7 @@ fn choosing_mistral_on_a_configured_console_still_resolves_the_tenant() {
     screens::handle_key(&mut state, esc());
     screens::handle_key(&mut state, down());
     screens::handle_key(&mut state, enter());
-    assert_eq!(state.context.provider.name, "litellm");
+    assert_eq!(state.context.provider.name, "custom-provider");
     assert!(matches_launch_snapshot(&state.context, &state.config));
 }
 
@@ -138,7 +139,7 @@ fn shell_key_status(active: Option<&str>, mistral: Option<&str>) -> SetupStatus 
     SetupStatus {
         active_credential_source: active.map(str::to_owned),
         mistral_active_credential_source: mistral.map(str::to_owned),
-        ..litellm_status()
+        ..custom_status()
     }
 }
 
@@ -171,7 +172,7 @@ fn choosing_the_active_provider_warns_for_its_own_shell_key() {
     assert_eq!(state.screen, Screen::ApiKey);
     assert_eq!(
         state.context.shell_key_override.as_deref(),
-        Some("LITELLM_API_KEY")
+        Some("CUSTOM_API_KEY")
     );
 }
 
@@ -193,13 +194,13 @@ fn backing_out_of_mistral_restores_the_active_providers_warning() {
         screens::handle_key(&mut state, down());
         screens::handle_key(&mut state, enter());
         let warning = state.context.shell_key_override.as_deref();
-        assert_eq!(warning, Some("LITELLM_API_KEY"), "{case}");
+        assert_eq!(warning, Some("CUSTOM_API_KEY"), "{case}");
     }
 }
 
 #[test]
 fn choosing_mistral_on_a_configured_console_preselects_other() {
-    let mut status = litellm_status();
+    let mut status = custom_status();
     if let Some(mistral) = status.mistral_provider.as_mut() {
         mistral.browser_auth_base_url = Some("https://console.acme.internal".into());
         mistral.browser_auth_api_base_url = Some("https://console.acme.internal/api".into());
@@ -214,4 +215,41 @@ fn choosing_mistral_on_a_configured_console_preselects_other() {
     screens::handle_key(&mut state, enter());
     assert_eq!(state.screen, Screen::SignInTarget);
     assert_eq!(state.sign_in_target_selected, 1);
+}
+
+#[test]
+fn provider_choice_carries_per_provider_allow_mistral_api_key_setup() {
+    let mut status = custom_status();
+    status.oidc_enabled = true;
+    status.allow_mistral_api_key_setup = Some(false);
+    status.provider.allow_mistral_api_key_setup = Some(true);
+    if let Some(mistral) = status.mistral_provider.as_mut() {
+        mistral.allow_mistral_api_key_setup = Some(false);
+    }
+    let mut state = OnboardingState {
+        offers_provider_choice: true,
+        ..OnboardingState::default()
+    };
+    wizard::seed(&mut state, &status);
+    assert_eq!(
+        state.context.provider.allow_mistral_api_key_setup,
+        Some(true)
+    );
+
+    state.screen = Screen::ProviderChoice;
+    screens::handle_key(&mut state, enter());
+    assert_eq!(state.context.provider.name, "mistral");
+    assert_eq!(
+        state.context.provider.allow_mistral_api_key_setup,
+        Some(false)
+    );
+
+    screens::handle_key(&mut state, esc());
+    screens::handle_key(&mut state, down());
+    screens::handle_key(&mut state, enter());
+    assert_eq!(state.context.provider.name, "custom-provider");
+    assert_eq!(
+        state.context.provider.allow_mistral_api_key_setup,
+        Some(true)
+    );
 }

@@ -10,6 +10,9 @@ import pytest
 
 pytest.importorskip("mistralai_vibe_local_harness.vibe")
 
+from mistralai_vibe_local_harness.vibe._ssl import (
+    build_ssl_context as harness_ssl_context,
+)
 from mistralai_vibe_local_harness.vibe.completion_profile import (
     CatalogueEntry,
     InputModality,
@@ -32,6 +35,8 @@ from vibe.app_server._completion_facts import (
 from vibe.app_server.run_export import RunOutcome
 from vibe.core.config import ModelConfig, ProviderConfig
 from vibe.core.types import Backend
+from vibe.utils.http import build_ssl_context, configure_ssl_context
+from vibe.utils.session_environment import SessionEnvironment, using_session_environment
 
 _TEXT_AND_IMAGE = (InputModality.TEXT, InputModality.IMAGE)
 _TEXT_ONLY = (InputModality.TEXT,)
@@ -696,6 +701,40 @@ def test_a_client_that_cannot_be_built_costs_the_catalogue_not_the_session(
     assert catalogue.fetched == []
 
 
+@pytest.mark.parametrize("enable_system_trust_store", [False, True])
+def test_the_catalogue_trusts_what_completions_trust(
+    catalogue: _CountingFetcher,
+    monkeypatch: pytest.MonkeyPatch,
+    enable_system_trust_store: bool,
+) -> None:
+    """*Prepare*: The process's trust store setting, on or off.
+    *Do*: Compile the session's facts, catching the catalogue client's context.
+    *Assert*: It is the Harness Runtime's context for the provider, the one
+    completions use, not Vibe's own: off, that one trusts certifi only, so an
+    on-prem server completions reach failed the lookup (ConnectError) and the
+    session fell back to a guessed window.
+    """
+    # Prepare
+    configure_ssl_context(enable_system_trust_store=enable_system_trust_store)
+    contexts: list[object] = []
+
+    def _catching_client(**kwargs: object) -> httpx2.AsyncClient:
+        contexts.append(kwargs.get("verify"))
+        raise RuntimeError("stop before any request")
+
+    monkeypatch.setattr(_completion_facts, "VibeAsyncHTTPClient", _catching_client)
+
+    # Do
+    compile_session_model_facts(_keyed_provider(), _model(), _model())
+
+    # Assert
+    completions_context = harness_ssl_context(
+        use_system_trust_store=enable_system_trust_store
+    )
+    assert contexts == [completions_context]
+    assert contexts[0] is not build_ssl_context()
+
+
 def test_a_compile_on_the_event_loop_reads_only_the_cache(
     catalogue: _CountingFetcher,
 ) -> None:
@@ -816,60 +855,94 @@ def test_a_saved_catalogue_answer_reads_its_standard_levels_lowest_first() -> No
     assert restored.entry.reasoning.levels == ("low", "turbo", "high")
 
 
-def test_a_reopen_with_a_saved_answer_asks_the_catalogue_nothing(
-    catalogue: _CountingFetcher,
-) -> None:
-    """*Prepare*: A session saved with the catalogue's answer for its model, which
-    also compacts.
-    *Do*: Compile its facts again with that saved answer, as a reopen does.
-    *Assert*: The catalogue is not asked, and the facts match the first compile.
-    """
-    # Prepare
-    model = _model()
-    first = compile_session_model_facts(_keyed_provider(), model, model)
-    catalogue.fetched.clear()
-    _completion_facts.PROCESS_CATALOGUE_CACHE.clear()
-
-    # Do
-    reopened = compile_session_model_facts(
-        _keyed_provider(), model, model, saved=first.catalogue
-    )
-
-    # Assert
-    assert first.catalogue is not None
-    assert catalogue.fetched == []
-    assert reopened.agent == first.agent
-    assert reopened.compaction == first.compaction
-
-
-def test_a_reopen_with_a_saved_answer_asks_only_for_another_compaction_model(
+def test_a_reopen_keeps_its_saved_answer_but_asks_the_catalogue_again(
     catalogue: _CountingFetcher,
 ) -> None:
     """*Prepare*: A session saved with the catalogue's answer for its agent model,
     which compacts with another model.
-    *Do*: Compile its facts fresh, then again with that saved answer.
-    *Assert*: The fresh compile asks for both models at once; the reopen asks only
-    for the compaction model.
+    *Do*: Compile its facts again with that saved answer, as a reopen does, after
+    the card changed its window.
+    *Assert*: The reopen asks for both models at once, and its facts match the
+    first compile: the saved window stands.
     """
     # Prepare
     agent = _model("agent-model")
     compaction = _model("compaction-model")
-
-    # Do
     first = compile_session_model_facts(_keyed_provider(), agent, compaction)
-    fresh = list(catalogue.fetched)
     catalogue.fetched.clear()
     _completion_facts.PROCESS_CATALOGUE_CACHE.clear()
+    catalogue.entry = CatalogueEntry(context_window=131_072)
+
+    # Do
     reopened = compile_session_model_facts(
         _keyed_provider(), agent, compaction, saved=first.catalogue
     )
 
     # Assert
-    assert fresh == ["agent-model", "compaction-model"]
+    assert first.catalogue is not None
+    assert catalogue.fetched == ["agent-model", "compaction-model"]
     assert catalogue.most_in_flight == 2
-    assert catalogue.fetched == ["compaction-model"]
     assert reopened.agent == first.agent
-    assert reopened.compaction == first.compaction
+    assert reopened.warnings == ()
+
+
+@pytest.mark.parametrize(
+    ("at_reopen", "expected"),
+    [(85, 85), (4, 4), (None, 8)],
+    ids=["same-limit", "lowered-limit", "card-without-limit"],
+)
+def test_a_reopen_takes_the_image_limit_the_card_states_now(
+    catalogue: _CountingFetcher, at_reopen: int | None, expected: int
+) -> None:
+    """*Prepare*: A session started when the card stated 85 images.
+    *Do*: Reopen it with its saved answer while the card states ``at_reopen``.
+    *Assert*: The reopened session takes the card's limit now, or the Mistral
+    default of 8 when the card states none; the saved pin never holds it.
+    """
+    # Prepare
+    model = _model()
+    catalogue.entry = CatalogueEntry(context_window=500_000, max_images=85)
+    first = compile_session_model_facts(_keyed_provider(), model, model)
+    assert first.catalogue is not None
+    saved = _completion_facts.CatalogueSnapshot.from_pin(first.catalogue.to_pin())
+    _completion_facts.PROCESS_CATALOGUE_CACHE.clear()
+    catalogue.entry = CatalogueEntry(context_window=500_000, max_images=at_reopen)
+
+    # Do
+    reopened = compile_session_model_facts(_keyed_provider(), model, model, saved=saved)
+
+    # Assert
+    assert first.agent.max_images == 85
+    assert reopened.agent.max_images == reopened.compaction.max_images == expected
+
+
+def test_a_reopen_with_an_unreachable_card_takes_the_start_fallback_image_limit(
+    catalogue: _CountingFetcher,
+) -> None:
+    """*Prepare*: A session started when the card stated 85 images, then a
+    catalogue that refuses the connection.
+    *Do*: Reopen the session with its saved answer, and start a new one.
+    *Assert*: Both take the same fallback limit; the reopen keeps the saved window
+    and does not warn.
+    """
+    # Prepare
+    model = _model()
+    catalogue.entry = CatalogueEntry(context_window=500_000, max_images=85)
+    first = compile_session_model_facts(_keyed_provider(), model, model)
+    _completion_facts.PROCESS_CATALOGUE_CACHE.clear()
+    catalogue.fail = True
+
+    # Do
+    reopened = compile_session_model_facts(
+        _keyed_provider(), model, model, saved=first.catalogue
+    )
+    _completion_facts.PROCESS_CATALOGUE_CACHE.clear()
+    started = compile_session_model_facts(_keyed_provider(), model, model)
+
+    # Assert
+    assert reopened.agent.max_images == started.agent.max_images == 8
+    assert reopened.agent.context_window == 500_000
+    assert reopened.warnings == ()
 
 
 @pytest.mark.parametrize(
@@ -975,6 +1048,96 @@ async def test_the_catalogue_lookup_identifies_vibe(
         await provider_catalogue_fetcher(keyed, client).fetch("m")
 
     assert sent == [user_agent]
+
+
+@pytest.mark.asyncio
+async def test_the_catalogue_lookup_sends_env_headers_of_the_running_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: Env headers whose variables differ in the process and the session.
+    *Do*: Fetch a model inside the session.
+    *Assert*: The session's values are sent, and the cache key covers the API
+        key and the credential-named headers, distinct from the process's.
+    """
+    monkeypatch.setenv(_KEY_VAR, "test-key")
+    monkeypatch.setenv("PROJECT_ID", "process")
+    monkeypatch.setenv("GATEWAY_TOKEN", "process-token")
+    provider = _provider().model_copy(
+        update={
+            "api_key_env_var": _KEY_VAR,
+            "env_http_headers": {
+                "x-project-id": "PROJECT_ID",
+                "x-gateway-token": "GATEWAY_TOKEN",
+            },
+        }
+    )
+    session = SessionEnvironment.from_client({
+        _KEY_VAR: "test-key",
+        "PROJECT_ID": "session",
+        "GATEWAY_TOKEN": "session-token",
+    })
+    sent: list[tuple[str | None, str | None]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        sent.append((
+            request.headers.get("x-project-id"),
+            request.headers.get("x-gateway-token"),
+        ))
+        return httpx2.Response(200, json={"id": "m"})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        with using_session_environment(session):
+            fetcher = provider_catalogue_fetcher(provider, client)
+            await fetcher.fetch("m")
+            session_key = _completion_facts._catalogue_credential(provider)
+    process_key = _completion_facts._catalogue_credential(provider)
+
+    assert sent == [("session", "session-token")]
+    assert session_key == fetcher.credential
+    assert session_key == credential_fingerprint(
+        "test-key", {"x-gateway-token": "session-token"}
+    )
+    assert process_key != session_key
+
+
+@pytest.mark.asyncio
+async def test_the_platform_credential_catalogue_key_follows_session_env_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.stubs.fake_platform_credentials import FakePlatformCredentials
+
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    provider = _provider().model_copy(
+        update={
+            "api_base": "https://api.mistral.ai/v1",
+            "api_key_env_var": "MISTRAL_API_KEY",
+            "env_http_headers": {"x-gateway-token": "GATEWAY_TOKEN"},
+        }
+    )
+    creds = FakePlatformCredentials("oidc:v1:user-a")
+    sent: list[str | None] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request.headers.get("x-gateway-token"))
+        return httpx2.Response(200, json={"id": "m"})
+
+    keys: list[str | None] = []
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        for token in ("token-a", "token-b"):
+            session = SessionEnvironment.from_client({"GATEWAY_TOKEN": token})
+            with using_session_environment(session):
+                fetcher = provider_catalogue_fetcher(
+                    provider, client, credentials=creds
+                )
+                await fetcher.fetch("m")
+                lookup = _completion_facts._catalogue_credential(
+                    provider, credentials=creds
+                )
+            assert lookup == fetcher.credential
+            keys.append(lookup)
+
+    assert sent == ["token-a", "token-b"]
+    assert keys[0] != keys[1]
 
 
 def test_cli_oidc_catalogue_lookup_authenticates_and_isolates_cache_by_account(

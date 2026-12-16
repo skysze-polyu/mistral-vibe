@@ -17,7 +17,7 @@ from pydantic import (
 )
 
 from ....agent_messages import AgentMessageMetadata, AgentResultInput
-from ....session_values import EXPERIMENTAL
+from ....session_values import EXPERIMENTAL, _known_tags, _variant_tag
 from .base import JsonSchema, SessionModel, read_unknown_variant, write_unknown_variant
 from .common import (
     AbsolutePath,
@@ -43,8 +43,38 @@ type RelocationCheckpointKind = Annotated[
 ]
 """Experimental: a minor release may change or remove it. Only a local session manager that
 binds the working folder writes it."""
+type PluginsChangeCheckpointKind = Annotated[
+    Literal["plugins_change"], Field(json_schema_extra=EXPERIMENTAL)
+]
+"""Experimental: a minor release may change or remove it. A refresh that changes the Session's
+plugins writes it; its `details` hold the plugins `before` and `after`, each a list of
+`{"name", "version"}`."""
+type AppToolCallCheckpointKind = Annotated[
+    Literal["app_tool_call"], Field(json_schema_extra=EXPERIMENTAL)
+]
+"""Experimental: a minor release may change or remove it. An app's call of a plugin tool, outside
+the model's calls, writes it; its `details` hold `origin` (`"app"`), `tool`, `call_id`,
+`arguments`, `is_error`, and the call's result as `content`, `structured_content` and
+`error_message`. `arguments` are the ones the tool ran with, which a `pre_tool_call` hook can
+change, not the ones the app sent; when the call ended before the tool ran, because a hook skipped
+or failed it or the Session refused what a hook left, they are the ones the app sent. An entry a
+release before the result wrote holds the first five
+keys only, so read each of the other three as absent. A result too large for one session event is
+left out: the entry then holds `is_error` and an `error_message` that gives its size. The model
+does not see the call."""
+type OutboundsChangeCheckpointKind = Annotated[
+    Literal["outbounds_change"], Field(json_schema_extra=EXPERIMENTAL)
+]
+"""Experimental: a minor release may change or remove it. A change of the outbounds a Session
+sends its events to writes it; its `details` hold `sessionId`, the Session that wrote it, and
+`held`, the outbounds it holds from then on, in order: each `{"declaredId"}`, an outbound its
+agent declares, or `{"form"}`, the worker form of one of its own."""
 type CheckpointKind = (
-    Literal["compaction", "rollback", "resume", "custom", "model_change"] | RelocationCheckpointKind
+    Literal["compaction", "rollback", "resume", "custom", "model_change"]
+    | RelocationCheckpointKind
+    | PluginsChangeCheckpointKind
+    | AppToolCallCheckpointKind
+    | OutboundsChangeCheckpointKind
 )
 type HistoryEntryType = Annotated[
     Literal[
@@ -158,10 +188,27 @@ class HistoryEntryBase(HistoryEntryMetadata):
     annotations: dict[str, JsonValue] = Field(default_factory=dict)
 
 
+type OutcomeCause = Literal["failure", "skipped", "retry", "rejected", "steer", "interrupt"]
+
+
+class Outcome(SessionModel):
+    type: Literal["discarded"] | UnknownValue = "discarded"
+    cause: OutcomeCause | UnknownValue | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @model_validator(mode="after")
+    def validate_cause(self) -> Self:
+        if self.type == "discarded" and self.cause is None:
+            raise ValueError("Discarded outcome requires a cause")
+        return self
+
+
 class MessageHistoryEntry(HistoryEntryBase):
     type: Literal["message"] = "message"
     role: MessageRole
     content: list[ContentBlock] = Field(default_factory=list)
+    outcome: Outcome | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class AgentContextMessage(AgentMessageMetadata):
@@ -265,6 +312,7 @@ class ReasoningHistoryEntry(HistoryEntryBase):
     type: Literal["reasoning"] = "reasoning"
     summary: list[str] = Field(default_factory=list)
     text: str = ""
+    outcome: Outcome | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class PlanItem(SessionModel):
@@ -302,7 +350,15 @@ class ToolResultHistoryEntry(HistoryEntryBase):
         ),
     )
     error: ProtocolError | None = None
-    duration_ms: Annotated[int | None, Field(ge=0)] = None
+    duration_ms: Annotated[int | None, Field(ge=0)] = Field(
+        default=None,
+        description=(
+            "How long the tool ran, in milliseconds, set on a completed entry. For a sandbox tool "
+            "(`bash`, `read_file`, `write_file`, `edit`) it covers only the operation in the "
+            "sandbox, for a provided tool only its handler, and for an MCP tool only the call to "
+            "the server. For any other tool, it runs from sending the call to receiving its result."
+        ),
+    )
     content: list[ContentBlock] | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
@@ -417,7 +473,7 @@ class UnknownHistoryEntry(HistoryEntryBase):
     @model_validator(mode="before")
     @classmethod
     def wrap_wire_entry(cls, value: object) -> object:
-        return read_unknown_variant(value)
+        return read_unknown_variant(value, _HISTORY_ENTRY_TYPES)
 
     @model_serializer(mode="wrap")
     def write_wire_entry(
@@ -427,11 +483,7 @@ class UnknownHistoryEntry(HistoryEntryBase):
 
 
 def _history_entry_variant(value: object) -> str | None:
-    entry_type = value.get("type") if isinstance(value, dict) else getattr(value, "type", None)
-    # A missing or non-string type is malformed, not unknown: no variant accepts it.
-    if not isinstance(entry_type, str):
-        return None
-    return entry_type if entry_type in _HISTORY_ENTRY_TYPES else "unknown"
+    return _variant_tag(value, "type", _HISTORY_ENTRY_TYPES)
 
 
 type HistoryEntry = Annotated[
@@ -450,12 +502,6 @@ type HistoryEntry = Annotated[
     Discriminator(_history_entry_variant),
 ]
 
-# The tags of the union's variants, so a new entry type is known once it joins the union.
-_HISTORY_ENTRY_TYPES: frozenset[str] = frozenset(
-    metadata.tag
-    for variant in get_args(get_args(HistoryEntry.__value__)[0])
-    for metadata in variant.__metadata__
-    if isinstance(metadata, Tag) and metadata.tag != "unknown"
-)
+_HISTORY_ENTRY_TYPES = _known_tags(HistoryEntry)
 
 HistoryEntryAdapter: TypeAdapter[HistoryEntry] = TypeAdapter(HistoryEntry)

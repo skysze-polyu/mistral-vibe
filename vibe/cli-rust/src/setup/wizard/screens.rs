@@ -25,6 +25,7 @@ pub fn handle_key(state: &mut OnboardingState, key: KeyEvent) -> Option<Action> 
         Screen::SignInTarget => handle_sign_in_target(state, key),
         Screen::CustomDomain => handle_custom_domain(state, key),
         Screen::BrowserSignIn => handle_browser_sign_in(state, key),
+        Screen::TenantSelection => super::oidc_tenant::handle_key(state, key),
         Screen::ApiKey => handle_api_key(state, key),
     }
 }
@@ -188,6 +189,9 @@ pub(super) fn edit_key(input: &mut OnboardingInput, key: &KeyEvent) -> bool {
 }
 
 fn handle_browser_sign_in(state: &mut OnboardingState, key: KeyEvent) -> Option<Action> {
+    if state.browser_sign_in.is_finishing() {
+        return None;
+    }
     match key.code {
         KeyCode::Char('r') if state.browser_sign_in.variant == super::SignInVariant::Error => {
             Some(Action::RetrySignIn)
@@ -195,11 +199,11 @@ fn handle_browser_sign_in(state: &mut OnboardingState, key: KeyEvent) -> Option<
         KeyCode::Char('c') if state.browser_sign_in.sign_in_url.is_some() => {
             Some(Action::CopySignInUrl)
         }
-        KeyCode::Char('m') if state.browser_sign_in.variant != super::SignInVariant::Success => {
+        KeyCode::Char('m') => {
             state.screen = Screen::ApiKey;
             Some(Action::AbortSignIn)
         }
-        KeyCode::Esc if state.browser_sign_in.variant != super::SignInVariant::Success => {
+        KeyCode::Esc => {
             // Backing out abandons the attempted domain: the context returns
             // to the launch snapshot, so a later API-key submission cannot
             // whoami the abandoned host (the 'm' manual path below keeps the
@@ -220,7 +224,9 @@ fn handle_browser_sign_in(state: &mut OnboardingState, key: KeyEvent) -> Option<
 fn handle_api_key(state: &mut OnboardingState, key: KeyEvent) -> Option<Action> {
     match key.code {
         KeyCode::Esc => {
-            state.screen = if state.context.supports_browser_sign_in || state.context.oidc_enabled {
+            state.screen = if state.context.supports_browser_sign_in
+                || (state.context.oidc_enabled && state.provider_choice.is_none())
+            {
                 Screen::AuthMethod
             } else {
                 state.before_auth()
@@ -275,6 +281,7 @@ pub fn paste(state: &mut OnboardingState, text: &str) {
             input_edit::insert(&mut input.value, &mut input.cursor, &text);
             validate_custom_domain_input(state);
         }
+        Screen::TenantSelection => state.tenant_picker.paste(&text),
         Screen::ApiKey => {
             input_edit::insert(
                 &mut state.api_key_input.value,

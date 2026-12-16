@@ -7,9 +7,17 @@ import sys
 from typing import Literal, cast
 from urllib.parse import urlsplit
 
+_OIDC_DISABLED_VALUES = frozenset({"0", "false", "no", "off"})
+
 
 def oidc_enabled() -> bool:
-    return os.environ.get("VIBE_CLI_OIDC_ENABLED", "").lower() in {"1", "true"}
+    raw = os.environ.get("VIBE_CLI_OIDC_ENABLED", "").strip().lower()
+    # Off by default on Windows until the encrypted Windows token store is
+    # verified on Windows (INC-2058 / mistral-vibe#1838): unset or blank means
+    # off on Windows only.
+    if not raw and sys.platform == "win32":
+        return False
+    return raw not in _OIDC_DISABLED_VALUES
 
 
 type OidcFlow = Literal["browser", "device"]
@@ -21,6 +29,8 @@ _ASCII_DEL = 0x7F
 def has_control_chars(value: str) -> bool:
     return any(ord(ch) < _ASCII_PRINTABLE_MIN or ord(ch) == _ASCII_DEL for ch in value)
 
+
+type OidcErrorType = Literal["oidc_error", "storage_error", "unexpected_error"]
 
 type OidcErrorReason = Literal[
     "access_denied",
@@ -42,6 +52,8 @@ class _CliRegistration:
     audience: str
     # First-party web origins that also accept the CLI ID token.
     web_origins: tuple[str, ...]
+    # Regional API origins that also accept the ID token minted for ``audience``.
+    regional_api_origins: tuple[str, ...] = ()
 
 
 # Dedicated CLI registrations: sre-infra PR #10140, VIBE-5365.
@@ -50,32 +62,126 @@ _CLI_REGISTRATIONS = {
         client_id="3484b11e-2029-4a52-b289-dc826fc03c00",
         audience="https://api.globalaegis.net",
         web_origins=("https://chat.globalaegis.net", "https://console.globalaegis.net"),
+        regional_api_origins=("https://api.eu.globalaegis.net",),
     ),
     "https://auth.mistral.ai": _CliRegistration(
         client_id="829da7e7-628f-4795-829a-8cca609c76d4",
         audience="https://api.mistral.ai",
         web_origins=("https://chat.mistral.ai", "https://console.mistral.ai"),
+        regional_api_origins=("https://api.eu.mistral.ai", "https://api.us.mistral.ai"),
     ),
 }
 _DEFAULT_ISSUER = "https://auth.mistral.ai"
 
 
+type NormalizedOrigin = tuple[str, str, int]
+
+
+def normalized_origin(
+    value: str, *, bare_origin: bool = True, allow_websocket: bool = False
+) -> NormalizedOrigin | None:
+    """Return ``(scheme, host, port)`` for a valid HTTP(S) (or WS(S) when
+    ``allow_websocket`` is True) URL, else ``None``.
+
+    Rejects control characters, whitespace, embedded userinfo, invalid ports,
+    and — when ``bare_origin`` is True — any non-root path, query, or fragment.
+    """
+    if not value or has_control_chars(value) or any(ch.isspace() for ch in value):
+        return None
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError:
+        return None
+    scheme = parsed.scheme
+    if allow_websocket:
+        scheme = {"wss": "https", "ws": "http"}.get(scheme, scheme)
+    if scheme not in {"http", "https"} or not parsed.hostname:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if bare_origin and (
+        parsed.path not in {"", "/"} or parsed.query or parsed.fragment
+    ):
+        return None
+    default_port = 80 if scheme == "http" else 443
+    return scheme, parsed.hostname, port if port is not None else default_port
+
+
 @dataclass(frozen=True, slots=True)
-class RegisteredWebOrigin:
-    """A first-party web origin that accepts the ID token issued for ``audience``."""
+class RegisteredAudienceAlias:
+    """A first-party web or regional API origin that accepts the ID token
+    issued for a registration's primary ``audience``.
+    """
 
     issuer: str
     audience: str
 
 
-def registered_web_origin(origin: str) -> RegisteredWebOrigin | None:
-    """The registration whose ID token ``origin`` (``scheme://host[:port]``)
-    accepts, when it is one of its first-party web origins.
-    """
+def _build_registered_audience_aliases() -> dict[
+    NormalizedOrigin, RegisteredAudienceAlias
+]:
+    aliases: dict[NormalizedOrigin, RegisteredAudienceAlias] = {}
     for issuer, registration in _CLI_REGISTRATIONS.items():
-        if origin in registration.web_origins:
-            return RegisteredWebOrigin(issuer=issuer, audience=registration.audience)
-    return None
+        alias = RegisteredAudienceAlias(issuer=issuer, audience=registration.audience)
+        for candidate in (
+            *registration.web_origins,
+            *registration.regional_api_origins,
+        ):
+            key = normalized_origin(candidate)
+            if key is None:
+                raise ValueError(f"Invalid registered origin: {candidate!r}")
+            aliases[key] = alias
+    return aliases
+
+
+_REGISTERED_AUDIENCE_ALIASES = _build_registered_audience_aliases()
+
+
+def _build_registered_console_origins() -> frozenset[NormalizedOrigin]:
+    origins: set[NormalizedOrigin] = set()
+    for registration in _CLI_REGISTRATIONS.values():
+        for candidate in registration.web_origins:
+            key = normalized_origin(candidate)
+            if key is not None and key[1].startswith("console."):
+                origins.add(key)
+    return frozenset(origins)
+
+
+def _build_registered_primary_audiences() -> frozenset[NormalizedOrigin]:
+    origins: set[NormalizedOrigin] = set()
+    for registration in _CLI_REGISTRATIONS.values():
+        key = normalized_origin(registration.audience)
+        if key is not None:
+            origins.add(key)
+    return frozenset(origins)
+
+
+_REGISTERED_CONSOLE_ORIGINS = _build_registered_console_origins()
+_REGISTERED_PRIMARY_AUDIENCES = _build_registered_primary_audiences()
+
+
+def is_registered_console_origin(origin: str) -> bool:
+    """Whether ``origin`` is a registered first-party console origin."""
+    key = normalized_origin(origin)
+    return key is not None and key in _REGISTERED_CONSOLE_ORIGINS
+
+
+def is_registered_primary_audience(origin: str) -> bool:
+    """Whether ``origin`` is a registered first-party primary API audience."""
+    key = normalized_origin(origin)
+    return key is not None and key in _REGISTERED_PRIMARY_AUDIENCES
+
+
+def registered_audience_alias(origin: str) -> RegisteredAudienceAlias | None:
+    """The registration whose ID token ``origin`` (``scheme://host[:port]``)
+    accepts as an alias for its primary audience (first-party web or regional
+    API origin), or ``None`` otherwise (including for the primary audience).
+    """
+    normalized = normalized_origin(origin)
+    if normalized is None:
+        return None
+    return _REGISTERED_AUDIENCE_ALIASES.get(normalized)
 
 
 class OidcError(Exception):
@@ -88,7 +194,7 @@ class OidcError(Exception):
 
 def require_oidc_enabled() -> None:
     if not oidc_enabled():
-        raise OidcError("CLI OIDC experiment is disabled")
+        raise OidcError("CLI OIDC authentication is disabled")
 
 
 def _oidc_config_from_env(*, require_flag: bool) -> OidcConfig:
@@ -131,11 +237,11 @@ def validate_oidc_url(
 ) -> str:
     if has_control_chars(value) or any(ch.isspace() for ch in value):
         raise OidcError("OIDC URLs must not contain whitespace or control characters")
-    parsed = urlsplit(value)
     try:
+        parsed = urlsplit(value)
         port = parsed.port
     except ValueError:
-        raise OidcError("Invalid OIDC URL port") from None
+        raise OidcError("Invalid OIDC URL") from None
     local = parsed.hostname in {"127.0.0.1", "::1"}
     invalid_origin = (
         not parsed.hostname
@@ -174,6 +280,7 @@ def is_explicit_oidc_flow(
 def resolve_oidc_flow(
     requested: OidcFlowPreference | None = None,
     *,
+    delegated: bool = False,
     environ: Mapping[str, str] | None = None,
     platform: str | None = None,
 ) -> OidcFlow:
@@ -184,6 +291,12 @@ def resolve_oidc_flow(
     ``device``) decides; ``auto`` picks ``device`` over SSH or on headless
     Linux when no ``DISPLAY``/``WAYLAND_DISPLAY`` is usable (a forwarded
     display still gets the browser flow) and ``browser`` everywhere else.
+
+    When ``delegated`` is True (ACP ``browser-auth-delegated``), the browser
+    opens on the client host rather than the agent host's display, so any
+    remote session (SSH, Dev Containers, Codespaces) picks ``device`` even
+    when ``DISPLAY``/``WAYLAND_DISPLAY`` is set, while still honoring explicit
+    ``VIBE_CLI_OIDC_FLOW`` overrides and keeping automatic browser fallback.
     """
     if requested in {"browser", "device"}:
         return cast(OidcFlow, requested)
@@ -195,7 +308,16 @@ def resolve_oidc_flow(
         raise OidcError("VIBE_CLI_OIDC_FLOW must be 'auto', 'browser', or 'device'")
     plat = sys.platform if platform is None else platform
     has_display = bool(env.get("DISPLAY") or env.get("WAYLAND_DISPLAY"))
-    over_ssh = bool(env.get("SSH_CONNECTION") or env.get("SSH_TTY"))
+    over_ssh = bool(
+        env.get("SSH_CONNECTION") or env.get("SSH_TTY") or env.get("SSH_CLIENT")
+    )
+    if delegated:
+        remote_container = any(
+            env.get(var, "").strip().lower() not in {"", "0", "false"}
+            for var in ("REMOTE_CONTAINERS", "CODESPACES")
+        )
+        if over_ssh or remote_container:
+            return "device"
     # A forwarded display (X11/Wayland over SSH) can still run the loopback
     # browser flow, so only fall back to device when no display is usable.
     headless_linux = plat.startswith("linux") and not has_display
@@ -210,10 +332,27 @@ class OidcConfig:
     redirect_uri: str
     scope: str = "openid offline_access email profile"
 
+    def _matched_registration(self) -> _CliRegistration | None:
+        """The built-in registration matching both ``issuer`` and ``audience``."""
+        registration = _CLI_REGISTRATIONS.get(self.issuer)
+        if registration is None:
+            return None
+        audience_origin = normalized_origin(self.audience)
+        if audience_origin is None or audience_origin != normalized_origin(
+            registration.audience
+        ):
+            return None
+        return registration
+
     @property
     def web_origins(self) -> tuple[str, ...]:
-        registration = _CLI_REGISTRATIONS.get(self.issuer)
+        registration = self._matched_registration()
         return registration.web_origins if registration is not None else ()
+
+    @property
+    def regional_api_origins(self) -> tuple[str, ...]:
+        registration = self._matched_registration()
+        return registration.regional_api_origins if registration is not None else ()
 
     @classmethod
     def from_env(cls, *, require_flag: bool = True) -> OidcConfig:

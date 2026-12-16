@@ -3,6 +3,7 @@
 
 mod ansi;
 mod manual;
+mod progress_view;
 mod view;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,10 +17,11 @@ use crate::terminal_read;
 use crate::ui::banner::petit_chat::PetitChat;
 use crate::ui::theme;
 use crate::update_notifier::gateway::UpdateSource;
+use crate::update_notifier::progress::UpdateProgress;
 use crate::update_notifier::update;
 
 pub use ansi::color_span;
-pub use manual::{manual_update_command, manual_update_lines};
+pub use manual::{manual_update_command, manual_update_lines, reinstall_lines, UV_PYTHON};
 pub use view::draw;
 pub use view::option_span;
 
@@ -154,6 +156,8 @@ pub async fn show_update_prompt(
     state: &UpdatePromptState,
     dismiss_on_continue: bool,
 ) -> Option<i32> {
+    // Read before the upgrade: a deleted binary no longer reports its install path.
+    let executable = std::env::current_exe().ok();
     let result = ask_update_prompt(state).await;
     match result {
         UpdatePromptResult::Continue => {
@@ -161,7 +165,8 @@ pub async fn show_update_prompt(
                 crate::update_notifier::update::mark_update_as_dismissed(
                     &crate::update_notifier::cache::FileSystemUpdateCacheRepository,
                     &state.latest_version,
-                );
+                )
+                .await;
             }
             None
         }
@@ -178,7 +183,8 @@ pub async fn show_update_prompt(
             update::record_revision_upgrade(
                 &crate::update_notifier::cache::FileSystemUpdateCacheRepository,
                 &state.latest_version,
-            );
+            )
+            .await;
             println!(
                 "{}\n  Run {} to start using the new version.",
                 color_span(
@@ -210,6 +216,12 @@ pub async fn show_update_prompt(
                     )
                 )
             );
+            let reinstall = executable
+                .filter(|_| !no_op)
+                .and_then(|path| reinstall_lines(state.source, &path));
+            if let Some(lines) = reinstall {
+                println!("{}", lines.join("\n"));
+            }
             // A startup no-op — the offer's own manager exited 0 without
             // upgrading, e.g. the re-resolved version is not newer after all
             // — must not cost the user their session or re-offer the same
@@ -219,7 +231,8 @@ pub async fn show_update_prompt(
                 crate::update_notifier::update::mark_update_as_dismissed(
                     &crate::update_notifier::cache::FileSystemUpdateCacheRepository,
                     &state.latest_version,
-                );
+                )
+                .await;
                 return None;
             }
             Some(1)
@@ -269,7 +282,7 @@ async fn dialog_loop(
     let mut state = state.clone();
     let mut chat = PetitChat::default();
     loop {
-        view::draw(terminal, &state, &mut chat);
+        view::draw(terminal, &state, &mut chat, &UpdateProgress::default());
         // The dialog runs no work, so its drawn frame is final; a closing key's fence is acked by the next surface.
         crate::replay_fence::ack_if(|| true);
         let event = match terminal_read::read() {
@@ -289,7 +302,7 @@ async fn dialog_loop(
         if state.updating {
             // Swap the options for the spinner, then run the upgrade,
             // cancellable by the quit keys.
-            view::draw(terminal, &state, &mut chat);
+            view::draw(terminal, &state, &mut chat, &UpdateProgress::default());
             return run_update(terminal, &state, &mut chat).await;
         }
     }
@@ -314,7 +327,9 @@ async fn run_update(
     #[allow(clippy::disallowed_methods)]
     let mut quit_keys = tokio::task::spawn_blocking(move || quit_key_reader(&reader_stop));
     let (terminate_update, update_terminated) = tokio::sync::watch::channel(false);
-    let update = update::do_update(&update_terminated);
+    let (progress_sender, progress) =
+        tokio::sync::watch::channel(UpdateProgress::for_offer(state.source));
+    let update = update::do_update(&update_terminated, &progress_sender);
     tokio::pin!(update);
     // The cat runs on UI time; the machine frame draws and acks the fences the key reader counts.
     let mut cat = crate::clock::interval(crate::ui::banner::petit_chat::FRAME_INTERVAL);
@@ -345,7 +360,8 @@ async fn run_update(
                 chat.spin();
             }
             _ = frame.tick() => {
-                view::draw(terminal, state, chat);
+                let progress = progress.borrow().clone();
+                view::draw(terminal, state, chat, &progress);
                 // Only the cat moves; the reader advances UI time before counting the next fence, so no stale cat is acked.
                 crate::replay_fence::ack_if(|| !cat.is_due());
             }

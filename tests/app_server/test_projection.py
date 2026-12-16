@@ -442,7 +442,6 @@ async def test_config_view_lists_a_host_supplied_user_config_as_local() -> None:
     assert [(model.alias, model.source) for model in view.models] == [
         ("host-model", "local"),
         ("mistral-large-4-0", "local"),
-        ("mistral-medium-3.5", "local"),
     ]
 
 
@@ -665,6 +664,43 @@ def test_config_view_reports_the_models_that_require_an_upgrade() -> None:
     }
 
 
+def test_config_view_offers_a_cost_budget_only_on_priced_models() -> None:
+    """*Prepare*: An unpriced active model, a model priced by input and output
+    rates, and one priced by a cached input rate alone.
+    *Do*: Project the config view.
+    *Assert*: Only the priced models offer a cost budget, as ``goal/set``
+    accepts one on them only.
+    """
+    from vibe.core.config import ModelConfig
+
+    config = build_test_vibe_config(
+        models=[
+            ModelConfig(name="local-model", provider="mistral", alias="local"),
+            ModelConfig(
+                name="large-model",
+                provider="mistral",
+                alias="large",
+                input_price=2.0,
+                output_price=6.0,
+            ),
+            ModelConfig(
+                name="cached-model",
+                provider="mistral",
+                alias="cached",
+                cached_input_price=0.2,
+            ),
+        ],
+        active_model="local",
+    )
+
+    serialized = project_config_view(config).model_dump(mode="json", by_alias=True)
+
+    assert serialized["activeModel"]["costBudgetAvailable"] is False
+    assert {
+        model["alias"]: model["costBudgetAvailable"] for model in serialized["models"]
+    } == {"local": False, "large": True, "cached": True}
+
+
 def test_config_view_does_not_advertise_file_delivery_without_runtime_support() -> None:
     from vibe.core.config import ModelConfig
 
@@ -822,3 +858,78 @@ def test_config_view_projects_experimental_enable_storage_usage(enabled: bool) -
     assert (
         type(config).model_validate(payload).experimental_enable_storage_usage is False
     )
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_config_view_projects_experimental_shared_app_server(enabled: bool) -> None:
+    config = project_config_view(
+        build_test_vibe_config(experimental_shared_app_server=enabled)
+    )
+
+    payload = config.model_dump(mode="json", by_alias=True)
+    assert payload["experimentalSharedAppServer"] is enabled
+    del payload["experimentalSharedAppServer"]
+    assert type(config).model_validate(payload).experimental_shared_app_server is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("admin", "expected", "enforced"),
+    [(None, True, False), (False, False, True), (True, True, True)],
+)
+async def test_config_view_says_whether_the_org_enforces_the_shared_app_server(
+    config_dir: Path, admin: bool | None, expected: bool, enforced: bool
+) -> None:
+    """The client lets VIBE_EXPERIMENTAL_SHARED_APP_SERVER win only over the
+    user's own config, so it must know when the value is the organization's.
+    """
+    from vibe.core.config import build_default_orchestrator
+    from vibe.core.config.layers.admin import AdminConfigLayer
+
+    config_file = config_dir / "config.toml"
+    data = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    data["experimental_shared_app_server"] = True
+    config_file.write_text(tomli_w.dumps(data), encoding="utf-8")
+    orchestrator = await build_default_orchestrator()
+    if admin is not None:
+        orchestrator.replace_or_append_layer(
+            AdminConfigLayer.NAME,
+            AdminConfigLayer(data={"experimental_shared_app_server": admin}),
+        )
+        await orchestrator.reload()
+
+    payload = project_config_view(orchestrator.config).model_dump(
+        mode="json", by_alias=True
+    )
+
+    assert payload["experimentalSharedAppServer"] is expected
+    assert payload["experimentalSharedAppServerEnforced"] is enforced
+
+
+@pytest.mark.asyncio
+async def test_config_view_reports_growthbooks_shared_app_server_as_not_enforced(
+    config_dir: Path,
+) -> None:
+    """A GrowthBook rollout is not the organization's: the client's
+    VIBE_EXPERIMENTAL_SHARED_APP_SERVER still wins over it.
+    """
+    from vibe.core.config import build_default_orchestrator
+    from vibe.core.config.layers.growthbook import (
+        GrowthbookLayer,
+        set_variants_and_reload,
+    )
+    from vibe.core.experiments.active import ExperimentName
+
+    orchestrator = await build_default_orchestrator()
+    layer = orchestrator.get_layer(GrowthbookLayer.NAME)
+    assert isinstance(layer, GrowthbookLayer)
+    await set_variants_and_reload(
+        orchestrator, layer, {ExperimentName.SHARED_APP_SERVER.value: True}
+    )
+
+    payload = project_config_view(orchestrator.config).model_dump(
+        mode="json", by_alias=True
+    )
+
+    assert payload["experimentalSharedAppServer"] is True
+    assert payload["experimentalSharedAppServerEnforced"] is False

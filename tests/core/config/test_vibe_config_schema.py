@@ -325,13 +325,9 @@ def test_subagent_limits_reject_non_positive_values(setting: dict[str, object]) 
 
 def test_built_in_models_carry_the_sourced_values() -> None:
     # A typo in a price, level set, or window would otherwise ship silently.
-    from vibe.core.config.vibe_schema import (
-        DEFAULT_ACTIVE_MODEL_CONFIG,
-        DEFAULT_MODELS,
-        MEDIUM_3_5_MODEL_CONFIG,
-    )
+    from vibe.core.config.vibe_schema import DEFAULT_ACTIVE_MODEL_CONFIG, DEFAULT_MODELS
 
-    assert DEFAULT_MODELS == [DEFAULT_ACTIVE_MODEL_CONFIG, MEDIUM_3_5_MODEL_CONFIG]
+    assert DEFAULT_MODELS == [DEFAULT_ACTIVE_MODEL_CONFIG]
     large = DEFAULT_ACTIVE_MODEL_CONFIG
     assert (large.name, large.alias) == ("mistral-large-4-0", "mistral-large-4-0")
     assert large.display_name == "Mistral Large 4"
@@ -346,39 +342,16 @@ def test_built_in_models_carry_the_sourced_values() -> None:
     assert large.max_context_length == 1048576
     assert large.auto_compact_threshold == 400000
     assert large.supports_images is True
-    medium = MEDIUM_3_5_MODEL_CONFIG
-    assert (medium.name, medium.alias) == (
-        "mistral-vibe-cli-latest",
-        "mistral-medium-3.5",
-    )
-    assert medium.display_name == "Mistral Medium 3.5"
-    assert medium.temperature == 1.0
-    assert (medium.input_price, medium.output_price, medium.cached_input_price) == (
-        1.5,
-        7.5,
-        0.15,
-    )
-    assert medium.thinking == "high"
-    assert list(medium.thinking_levels) == ["off", "high"]
-    assert medium.max_context_length == 262144
-    assert medium.supports_images is True
 
 
-def test_mistral_large_4_is_the_default_and_listed_first() -> None:
-    from vibe.core.config.vibe_schema import MEDIUM_3_5_MODEL_CONFIG
-
-    config = VibeConfigSchema()
-
-    assert list(config.models) == ["mistral-large-4-0", MEDIUM_3_5_MODEL_CONFIG.alias]
-    assert config.resolve_default_model_alias() == "mistral-large-4-0"
-    assert config.validation_warnings == ()
-
-
-def test_a_pin_on_medium_3_5_keeps_it_over_the_default() -> None:
+def test_a_pin_on_the_removed_medium_3_5_runs_large_4_with_a_notice() -> None:
     config = VibeConfigSchema(active_model="mistral-medium-3.5")
 
-    assert config.get_active_model().alias == "mistral-medium-3.5"
-    assert config.validation_warnings == ()
+    assert config.get_active_model().alias == "mistral-large-4-0"
+    assert config.validation_warnings == (
+        "Model 'mistral-medium-3.5' is not available — running 'Mistral Large 4'."
+        " Pick another model to stop this notice.",
+    )
 
 
 def test_unpinned_active_model_resolves_to_default_model() -> None:
@@ -1396,6 +1369,36 @@ def test_the_vibebot_local_tools_are_exposed_only_by_the_users_own_config(
     ]
 
 
+@pytest.mark.parametrize(
+    ("layer", "kept"),
+    [
+        ("user-toml", True),
+        ("user-supplied", True),
+        ("admin", True),
+        ("project-toml", False),
+        ("agent-profile", False),
+        ("overrides", False),
+        ("environment", False),
+        ("growthbook", True),
+    ],
+)
+def test_only_the_users_or_the_orgs_config_or_growthbook_sets_the_shared_app_server(
+    layer: str, kept: bool
+) -> None:
+    """Which process serves every CLI cannot follow a folder, a session or
+    one launch's environment. GrowthBook's rollout is per account, like the
+    user's config, and sits below it.
+    """
+    layers = VibeConfigSchema.prepare_layers([
+        (layer, {"experimental_shared_app_server": True, "theme": "ansi-dark"})
+    ])
+
+    expected: dict[str, object] = {"theme": "ansi-dark"}
+    if kept:
+        expected["experimental_shared_app_server"] = True
+    assert [data for _, data in layers] == [expected]
+
+
 def test_a_vibebot_local_tools_entry_asks_by_default_and_caps_its_result_size() -> None:
     config = build_test_vibe_config(
         vibe_bot_local_tools=[{"server": "grafana", "tools": ["query_prometheus"]}]
@@ -1675,18 +1678,18 @@ async def test_a_rebuild_that_drops_the_active_models_provider_falls_back() -> N
     from vibe.core.config.layers.default import DefaultConfigLayer
     from vibe.core.config.layers.overrides import OverridesLayer
 
-    model = '[[models]]\nalias = "opus"\nname = "azure_ai/opus"\nprovider = "gw"\n'
+    model = '[[models]]\nalias = "glm-5.3"\nname = "glm-5.3"\nprovider = "gw"\n'
     admin = AdminConfigLayer()
     admin.load_managed_toml(
         f'[[providers]]\nname = "gw"\napi_base = "https://gw.example.com"\n{model}'
     )
-    overrides = OverridesLayer(data={"active_model": "opus"})
+    overrides = OverridesLayer(data={"active_model": "glm-5.3"})
     orchestrator = await ConfigOrchestrator.create(
         schema=VibeConfigSchema,
         layers=[DefaultConfigLayer(schema=VibeConfigSchema), overrides, admin],
         default_layer_resolver=lambda: overrides,
     )
-    assert orchestrator.config.get_active_model().alias == "opus"
+    assert orchestrator.config.get_active_model().alias == "glm-5.3"
 
     # The refreshed admin config no longer defines the provider.
     admin.load_managed_toml(model)
@@ -1694,8 +1697,8 @@ async def test_a_rebuild_that_drops_the_active_models_provider_falls_back() -> N
 
     assert orchestrator.config.get_active_model().alias == "mistral-large-4-0"
     assert orchestrator.config.missing_model_warnings == (
-        "Model 'opus' left out: provider 'gw' is not configured",
-        "Model 'opus' is not available: provider 'gw' is not configured — "
+        "Model 'glm-5.3' left out: provider 'gw' is not configured",
+        "Model 'glm-5.3' is not available: provider 'gw' is not configured — "
         "running 'Mistral Large 4'. Pick another model to stop this notice.",
     )
 

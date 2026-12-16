@@ -28,12 +28,16 @@ mod argument_hint;
 mod artifacts;
 #[path = "units/artifacts_actions.rs"]
 mod artifacts_actions;
+#[path = "units/artifacts_dismissed.rs"]
+mod artifacts_dismissed;
 #[path = "units/artifacts_guards.rs"]
 mod artifacts_guards;
 #[path = "units/artifacts_modal.rs"]
 mod artifacts_modal;
 #[path = "units/banner.rs"]
 mod banner;
+#[path = "units/bash_file_completion.rs"]
+mod bash_file_completion;
 #[path = "units/border_corners.rs"]
 mod border_corners;
 #[path = "units/bottom_bar_copy_path.rs"]
@@ -44,6 +48,8 @@ mod bottom_bar_layout;
 mod bottom_bar_overflow;
 #[path = "units/bottom_bar_selection.rs"]
 mod bottom_bar_selection;
+#[path = "units/bottom_bar_sessions_button.rs"]
+mod bottom_bar_sessions_button;
 #[path = "units/bounded_message.rs"]
 mod bounded_message;
 #[path = "units/builtin_skill_commands.rs"]
@@ -102,6 +108,8 @@ mod composer_clicks;
 mod composer_history_edits;
 #[path = "units/composer_history_ownership.rs"]
 mod composer_history_ownership;
+#[path = "units/composer_loading_height.rs"]
+mod composer_loading_height;
 #[path = "units/composer_mentions.rs"]
 mod composer_mentions;
 #[path = "units/composer_model_click.rs"]
@@ -120,6 +128,8 @@ mod config_filter;
 mod config_selection;
 #[path = "units/config_write.rs"]
 mod config_write;
+#[path = "units/connection_resync.rs"]
+mod connection_resync;
 #[path = "units/connector_web.rs"]
 mod connector_web;
 #[path = "units/context_app.rs"]
@@ -142,6 +152,8 @@ mod crossterm_keys;
 mod cwd_follow;
 #[path = "units/debug_console.rs"]
 mod debug_console;
+#[path = "units/departed_session_callbacks.rs"]
+mod departed_session_callbacks;
 #[path = "units/dir_complete.rs"]
 mod dir_complete;
 #[path = "units/dir_completion.rs"]
@@ -176,6 +188,8 @@ mod fence_copy;
 mod file_autocomplete_gate;
 #[path = "units/file_index_events.rs"]
 mod file_index_events;
+#[path = "units/file_index_feed.rs"]
+mod file_index_feed;
 #[path = "units/file_index_metrics.rs"]
 mod file_index_metrics;
 #[path = "units/file_index_rescan_ignore.rs"]
@@ -196,6 +210,10 @@ mod foreign_session;
 mod frames_oversized;
 #[path = "units/goal.rs"]
 mod goal;
+#[path = "units/goal_cost.rs"]
+mod goal_cost;
+#[path = "units/goal_cost_budget.rs"]
+mod goal_cost_budget;
 #[path = "units/goal_edit_save.rs"]
 mod goal_edit_save;
 #[path = "units/goal_notice.rs"]
@@ -232,6 +250,10 @@ mod history_wrapped_recall;
 mod hook_notices;
 #[path = "units/hooks_browser.rs"]
 mod hooks_browser;
+#[path = "units/hover.rs"]
+mod hover;
+#[path = "units/hover_fields.rs"]
+mod hover_fields;
 #[path = "units/image_placeholders.rs"]
 mod image_placeholders;
 #[path = "units/image_prompt.rs"]
@@ -272,6 +294,10 @@ mod literal_image_paste;
 mod loading_frames;
 #[path = "units/loading_label_live_call.rs"]
 mod loading_label_live_call;
+#[path = "units/log_level_picker_layout.rs"]
+mod log_level_picker_layout;
+#[path = "units/logout.rs"]
+mod logout;
 #[path = "units/long_paste.rs"]
 mod long_paste;
 #[path = "units/loop_routing.rs"]
@@ -290,10 +316,18 @@ mod loops_telemetry;
 mod markdown_cache;
 #[path = "units/markdown_links.rs"]
 mod markdown_links;
+#[path = "units/markdown_list_blocks.rs"]
+mod markdown_list_blocks;
+#[path = "units/markdown_math.rs"]
+mod markdown_math;
+#[path = "units/markdown_math_display.rs"]
+mod markdown_math_display;
 #[path = "units/markdown_parse.rs"]
 mod markdown_parse;
 #[path = "units/markdown_plain.rs"]
 mod markdown_plain;
+#[path = "units/markdown_quotes_html.rs"]
+mod markdown_quotes_html;
 #[path = "units/markdown_table_layout.rs"]
 mod markdown_table_layout;
 #[path = "units/mcp_add_args.rs"]
@@ -328,6 +362,8 @@ mod mode_indicator;
 mod model_enforcement;
 #[path = "units/model_picker.rs"]
 mod model_picker;
+#[path = "units/model_picker_locked.rs"]
+mod model_picker_locked;
 #[path = "units/model_selection.rs"]
 mod model_selection;
 #[path = "units/mouse_pixels.rs"]
@@ -358,6 +394,10 @@ mod observability_rotating;
 mod observability_scrub;
 #[path = "units/observability_sentry_filter.rs"]
 mod observability_sentry_filter;
+#[path = "units/oidc_migration.rs"]
+mod oidc_migration;
+#[path = "units/oidc_tenant_picker.rs"]
+mod oidc_tenant_picker;
 #[path = "units/older_history.rs"]
 mod older_history;
 #[path = "units/onboarding_boot_pending.rs"]
@@ -386,10 +426,14 @@ mod onboarding_submit_choices;
 mod onboarding_whoami;
 #[path = "units/option_clicks.rs"]
 mod option_clicks;
+#[path = "units/option_drift.rs"]
+mod option_drift;
 #[path = "units/option_hover.rs"]
 mod option_hover;
 #[path = "units/option_list.rs"]
 mod option_list;
+#[path = "units/paste_folds.rs"]
+mod paste_folds;
 #[path = "units/paste_image.rs"]
 mod paste_image;
 #[path = "units/paste_image_clipboard.rs"]
@@ -410,6 +454,8 @@ mod plugin_mention;
 mod plugins;
 #[path = "units/plugins_detail.rs"]
 mod plugins_detail;
+#[path = "units/plugins_toggle.rs"]
+mod plugins_toggle;
 #[path = "units/pointer_shape.rs"]
 mod pointer_shape;
 #[path = "units/provider_auth.rs"]
@@ -426,6 +472,8 @@ mod proxy_setup;
 mod question_app;
 #[path = "units/question_app_answers.rs"]
 mod question_app_answers;
+#[path = "units/question_app_context.rs"]
+mod question_app_context;
 #[path = "units/question_app_free_text.rs"]
 mod question_app_free_text;
 #[path = "units/question_app_hide_other.rs"]
@@ -446,6 +494,8 @@ mod question_app_prefix_chrome;
 mod question_app_space_toggle;
 #[path = "units/question_app_stopped_subagent.rs"]
 mod question_app_stopped_subagent;
+#[path = "units/queue_edit_hold.rs"]
+mod queue_edit_hold;
 #[path = "units/queue_feedback_session.rs"]
 mod queue_feedback_session;
 #[path = "units/queue_hints.rs"]
@@ -460,6 +510,8 @@ mod queue_selection_flow;
 mod queue_spacer;
 #[path = "units/queue_steer_failures.rs"]
 mod queue_steer_failures;
+#[path = "units/queued_compact.rs"]
+mod queued_compact;
 #[path = "units/quit_confirmation.rs"]
 mod quit_confirmation;
 #[path = "units/quit_manager_state.rs"]
@@ -480,6 +532,8 @@ mod replay_drained;
 mod resume_agent_config;
 #[path = "units/resync_backend.rs"]
 mod resync_backend;
+#[path = "units/resync_backend_frames.rs"]
+mod resync_backend_frames;
 #[path = "units/retry_ahead_of_paused_queue.rs"]
 mod retry_ahead_of_paused_queue;
 #[path = "units/retry_presentation.rs"]
@@ -488,6 +542,8 @@ mod retry_presentation;
 mod reverse_search;
 #[path = "units/rewind.rs"]
 mod rewind;
+#[path = "units/rewind_targets.rs"]
+mod rewind_targets;
 #[path = "units/rewind_unanswered.rs"]
 mod rewind_unanswered;
 #[path = "units/rpc_contract.rs"]
@@ -506,6 +562,8 @@ mod runtime_refresh;
 mod scheduled_loop_fired;
 #[path = "units/scroll_anchor.rs"]
 mod scroll_anchor;
+#[path = "units/scroll_top_pin.rs"]
+mod scroll_top_pin;
 #[path = "units/scrollbar_drag.rs"]
 mod scrollbar_drag;
 #[path = "units/scrollbar_track_click.rs"]
@@ -528,6 +586,8 @@ mod server_notices;
 mod session_nav;
 #[path = "units/session_nav_copy.rs"]
 mod session_nav_copy;
+#[path = "units/session_nav_landing.rs"]
+mod session_nav_landing;
 #[path = "units/session_nav_overlays.rs"]
 mod session_nav_overlays;
 #[path = "units/session_nav_plain.rs"]
@@ -556,6 +616,8 @@ mod sessions_page_rename;
 mod sessions_page_render;
 #[path = "units/sessions_page_reopen.rs"]
 mod sessions_page_reopen;
+#[path = "units/sessions_page_resume_policy.rs"]
+mod sessions_page_resume_policy;
 #[path = "units/sessions_page_selection.rs"]
 mod sessions_page_selection;
 #[path = "units/sessions_page_trigger.rs"]
@@ -570,8 +632,30 @@ mod setup_probe;
 mod setup_welcome_gate;
 #[path = "units/setup_wire.rs"]
 mod setup_wire;
+#[path = "units/shared_server_client.rs"]
+mod shared_server_client;
+#[path = "units/shared_server_commands.rs"]
+mod shared_server_commands;
+#[path = "units/shared_server_hello.rs"]
+mod shared_server_hello;
+#[path = "units/shared_server_host_ids.rs"]
+mod shared_server_host_ids;
+#[path = "units/shared_server_paths.rs"]
+mod shared_server_paths;
+#[path = "units/shared_server_private_paths.rs"]
+mod shared_server_private_paths;
+#[path = "units/shared_server_registry.rs"]
+mod shared_server_registry;
+#[path = "units/shared_server_report.rs"]
+mod shared_server_report;
+#[path = "units/shared_server_support.rs"]
+mod shared_server_support;
+#[path = "units/shared_server_windows_client.rs"]
+mod shared_server_windows_client;
 #[path = "units/shell_submission.rs"]
 mod shell_submission;
+#[path = "units/shell_syntax.rs"]
+mod shell_syntax;
 #[path = "units/shift_tab.rs"]
 mod shift_tab;
 #[path = "units/skill.rs"]
@@ -614,6 +698,8 @@ mod skills_browser_selection;
 mod skills_browser_support;
 #[path = "units/skills_browser_tabs.rs"]
 mod skills_browser_tabs;
+#[path = "units/skills_browser_tracking.rs"]
+mod skills_browser_tracking;
 #[path = "units/skills_wire.rs"]
 mod skills_wire;
 #[path = "units/slash_completion.rs"]
@@ -648,6 +734,8 @@ mod storage_review_prune;
 mod storage_telemetry;
 #[path = "units/storage_unverified.rs"]
 mod storage_unverified;
+#[path = "units/stream_client.rs"]
+mod stream_client;
 #[path = "units/stress_command.rs"]
 mod stress_command;
 #[path = "units/subagent_notification.rs"]
@@ -660,6 +748,8 @@ mod system_proxy;
 mod tab_bar;
 #[path = "units/tab_cells.rs"]
 mod tab_cells;
+#[path = "units/terminal_cwd.rs"]
+mod terminal_cwd;
 #[path = "units/terminal_notifier.rs"]
 mod terminal_notifier;
 #[path = "units/tmux_focus.rs"]
@@ -668,6 +758,8 @@ mod tmux_focus;
 mod tmux_keys;
 #[path = "units/todo_tracker.rs"]
 mod todo_tracker;
+#[path = "units/transcript_row_cap.rs"]
+mod transcript_row_cap;
 #[path = "units/transcript_snapshot_order.rs"]
 mod transcript_snapshot_order;
 #[path = "units/trust_folder_copy.rs"]
@@ -715,6 +807,8 @@ mod terminal_probe;
 mod terminal_read;
 #[path = "units/theme_detection.rs"]
 mod theme_detection;
+#[path = "units/theme_scrollbar.rs"]
+mod theme_scrollbar;
 #[path = "units/thinking_picker.rs"]
 mod thinking_picker;
 #[path = "units/todo_sidebar_close.rs"]
@@ -731,6 +825,10 @@ mod transcript_diff;
 mod transcript_images;
 #[path = "units/transcript_patch.rs"]
 mod transcript_patch;
+#[path = "units/transcript_search.rs"]
+mod transcript_search;
+#[path = "units/transcript_search_edge.rs"]
+mod transcript_search_edge;
 #[path = "units/transcript_tool_group.rs"]
 mod transcript_tool_group;
 #[path = "units/trust_gate.rs"]
@@ -751,6 +849,10 @@ mod typeahead;
 mod unsolicited_turn;
 #[path = "units/update_brew_oracle.rs"]
 mod update_brew_oracle;
+#[path = "units/update_progress.rs"]
+mod update_progress;
+#[path = "units/update_progress_fuzz.rs"]
+mod update_progress_fuzz;
 #[path = "units/update_prompt.rs"]
 mod update_prompt;
 
@@ -760,12 +862,16 @@ mod program_resume;
 mod program_status;
 #[path = "units/program_status_detection.rs"]
 mod program_status_detection;
+#[path = "units/program_status_gates.rs"]
+mod program_status_gates;
 #[path = "units/program_status_regressions.rs"]
 mod program_status_regressions;
 #[path = "units/rail.rs"]
 mod rail;
 #[path = "units/rail_letters.rs"]
 mod rail_letters;
+#[path = "units/rail_over_answer.rs"]
+mod rail_over_answer;
 #[path = "units/rail_prs.rs"]
 mod rail_prs;
 #[path = "units/rail_spacing.rs"]
@@ -790,6 +896,8 @@ mod update_uv_oracle;
 mod update_version;
 #[path = "units/usage_gauge_reads.rs"]
 mod usage_gauge_reads;
+#[path = "units/user_hint_row.rs"]
+mod user_hint_row;
 #[path = "units/user_hints.rs"]
 mod user_hints;
 #[path = "units/version_flag.rs"]

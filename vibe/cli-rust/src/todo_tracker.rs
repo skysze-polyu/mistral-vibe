@@ -62,6 +62,16 @@ impl TodoTracker {
         self.todos.clear();
     }
 
+    /// A history page that starts after older entries: its newest settled todo effect replaces
+    /// the list, and a page without one keeps it (its effect may sit before the page).
+    pub fn follow_history(&mut self, history: Option<&Vec<Value>>) {
+        if let Some(todos) =
+            history.and_then(|entries| entries.iter().rev().find_map(todos_from_entry))
+        {
+            self.todos = todos;
+        }
+    }
+
     /// Adopting a session adopts its newest settled todo effect; live events never backfill.
     pub fn seed_from_history(&mut self, history: Option<&Vec<Value>>) {
         self.todos = history
@@ -82,9 +92,14 @@ pub struct TodoSidebar {
 }
 
 impl TodoSidebar {
+    /// Open and laid out beside the session screen, so it takes Esc.
+    pub fn docked(&self) -> bool {
+        self.open && self.visible
+    }
+
     /// Undock on Esc; a dropped or already-closed panel lets the key through.
     pub fn close(&mut self) -> bool {
-        let docked = self.open && self.visible;
+        let docked = self.docked();
         self.open &= !docked;
         docked
     }

@@ -18,6 +18,7 @@ from vibe.core.plugins._native import (
     ResolvedPluginSet,
 )
 from vibe.core.plugins._snapshot import PluginSourceKind, PluginToolExposure
+from vibe.utils.session_environment import session_environ, session_which
 
 if TYPE_CHECKING:
     from vibe.core.plugins._catalog import PluginConnectorCatalog, PluginMCPDiscovery
@@ -248,7 +249,9 @@ class PluginMaterializer:
     ) -> tuple[tuple[PluginLibraryDefinition, ...], Mapping[str, str]]:
         materialized: list[PluginLibraryDefinition] = []
         plugins = {plugin.name: plugin for plugin in resolution.plugins}
-        node_available = shutil.which("node") is not None
+        # The session's ``node``: its client's, on a shared server. Runs in a
+        # worker thread, which keeps the session environment of its caller.
+        node_available = session_which("node") is not None
         for definition in resolution.libraries:
             plugin = plugins[definition.plugin_name]
             if definition.language == "node" and not node_available:
@@ -335,13 +338,13 @@ class PluginMaterializer:
         environment: dict[str, str] = {}
         if python_roots:
             environment["PYTHONPATH"] = _prepend_search_paths(
-                python_roots, os.environ.get("PYTHONPATH")
+                python_roots, session_environ().get("PYTHONPATH")
             )
         if not node_roots:
             return environment
 
         environment["NODE_PATH"] = _prepend_search_paths(
-            node_roots, os.environ.get("NODE_PATH")
+            node_roots, session_environ().get("NODE_PATH")
         )
         environment[_PLUGIN_NODE_PATHS_ENV] = os.pathsep.join(map(str, node_roots))
         staging = (
@@ -353,7 +356,7 @@ class PluginMaterializer:
         _write_runtime_file(register_file, _NODE_LOADER_REGISTER)
         _write_runtime_file(loader_root / "loader-hooks.mjs", _NODE_LOADER_HOOKS)
         loader_option = f"--import={register_file.resolve(strict=True).as_uri()}"
-        existing_options = os.environ.get("NODE_OPTIONS", "").strip()
+        existing_options = session_environ().get("NODE_OPTIONS", "").strip()
         environment["NODE_OPTIONS"] = " ".join(
             option for option in (existing_options, loader_option) if option
         )

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::app::{App, Severity};
-use crate::server::Client;
+use crate::server::{Client, HistoryEntry};
 
 pub mod items;
 mod keys;
@@ -19,8 +19,10 @@ pub struct SessionNav {
     pub cursor: Option<String>,
     /// The last frame's items, oldest first; listed only while the cursor is on the conversation.
     pub items: Vec<Item>,
-    /// The next frame scrolls the cursor's item into view.
+    /// The next frame that draws the conversation scrolls the cursor's item into view; it stays set across frames that draw none, so it owes no frame.
     pub reveal: bool,
+    /// A landing asked for that scroll during a draw: the event loop owes one more frame, once.
+    pub owes_frame: bool,
     /// A group Right opened: the next frame moves the cursor onto its first member.
     pub entering: Option<String>,
     /// Whether `c` copies the cursor's item, for its key at a transcript revision: the hint reads it every frame.
@@ -102,15 +104,15 @@ pub fn focus(app: &mut App, key: String) {
     app.rail.chrome = None;
 }
 
-/// The key a cursor entering the conversation takes: no item has it, so the next frame resolves it to the newest one.
-const NEWEST: &str = "";
+/// The key a cursor entering the conversation takes: no item has it, so the next frame lands it on the newest item it shows, without scrolling while one shows.
+pub const NEWEST: &str = "";
 
 /// Whether Ctrl+X can land on the conversation: the main one shows an entry.
 pub fn reachable(app: &App) -> bool {
     app.subagents.viewed_subagent_id.is_none() && !app.view.transcript.is_empty()
 }
 
-/// Land on the newest item, which the next frame resolves.
+/// Land on the newest item on screen, which the next frame resolves.
 pub fn enter(app: &mut App) {
     focus(app, NEWEST.to_owned());
 }
@@ -170,6 +172,19 @@ pub fn rewind(app: &mut App, client: &Arc<Client>) {
     }
 }
 
+/// Whether `item` is the interrupt marker offering `/retry`.
+pub fn retryable(app: &App, item: &Item) -> bool {
+    let entry = app.view.transcript.entry_by_id(&item.entry);
+    matches!(entry.map(|entry| entry.entry), Some(HistoryEntry::Interrupt(marker)) if marker.retryable)
+}
+
+/// Resume the interrupted turn as `/retry` would, back in the input box.
+fn retry(app: &mut App, client: &Arc<Client>) {
+    crate::rail::leave(app);
+    crate::telemetry::slash_command_clicked(app, "/retry", "navigation");
+    crate::commands::retry::start_retry(app, client, "");
+}
+
 /// The child session Enter opens on a subagent call, when the subagent list can show it.
 pub fn child_session(app: &App, item: &Item) -> Option<String> {
     if item.kind != Kind::Subagent || !app.subagents.status_list_enabled {
@@ -186,20 +201,26 @@ pub fn child_session(app: &App, item: &Item) -> Option<String> {
     listed.then(|| child.to_owned())
 }
 
-/// Enter: open a subagent's own view, else fold or unfold the item.
-pub fn activate(app: &mut App) {
+/// Enter: retry an interrupt offering `/retry`, open a subagent's own view, else fold or unfold the item.
+pub fn activate(app: &mut App, client: &Arc<Client>) {
     let Some(item) = current(app).cloned() else {
         return;
     };
+    if retryable(app, &item) {
+        return retry(app, client);
+    }
     match child_session(app, &item) {
         Some(child) => crate::subagents::show_subagent_chat(app, &child),
         None => toggle(app, &item.key),
     }
 }
 
-/// Fold `key` open or shut, keeping the cursor's item in view.
+/// Fold `key` open or shut, or every paste of the prompt it names, keeping the cursor's item in view.
 pub fn toggle(app: &mut App, key: &str) {
-    let toggled = app.view.transcript.toggle_fold(&mut app.view.expanded, key);
+    let (transcript, expanded) = (&app.view.transcript, &mut app.view.expanded);
+    let toggled = transcript
+        .toggle_fold(expanded, key)
+        .or_else(|| transcript.toggle_pastes(expanded, key));
     app.view.transcript_cache.invalidate_layout();
     app.session_nav.reveal |= toggled.is_some();
     // A second arrow before the next frame reads the fold it just made, not the last frame's.

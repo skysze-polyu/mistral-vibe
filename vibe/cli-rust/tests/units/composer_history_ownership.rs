@@ -80,7 +80,7 @@ fn loading_a_queued_prompt_starts_a_separate_history() {
     let mut app = queued_app();
     input::handle_paste(&mut app, "draft".into());
     assert!(message_queue::enter(&mut app));
-    message_queue::edit_selected(&mut app);
+    message_queue::edit_selected(&mut app, &stub());
     assert!(!app.chat_input.restore_edit(false));
     input::handle_paste(&mut app, " edit".into());
     assert!(app.chat_input.restore_edit(false));
@@ -93,23 +93,23 @@ fn editing_a_queued_slash_message_keeps_it_a_prompt() {
     app.queue.items[0].prompt.text = "/config".into();
     assert!(message_queue::enter(&mut app));
 
-    message_queue::edit_selected(&mut app);
+    message_queue::edit_selected(&mut app, &stub());
 
     assert_eq!(app.chat_input.mode, InputMode::Prompt);
     assert_eq!(app.chat_input.input, "/config");
 }
 
 #[tokio::test]
-async fn pending_commands_preserve_draft_history_and_literal_prefixes() {
+async fn a_pending_command_preserves_draft_history_and_literal_prefixes() {
     for text in ["draft", "/literal", "!literal"] {
         let mut app = with_status(Status::Ready);
         paste_draft(&mut app, text);
         input::handle_paste(&mut app, " suffix".into());
         assert!(app.chat_input.restore_edit(false));
-        app.pending_commands.push("/help".into());
+        app.pending_command = Some("/help".into());
         let (tx, _rx) = mpsc::channel(1);
 
-        assert!(!submission::flush_pending(&mut app, &stub(), &tx));
+        submission::flush_pending(&mut app, &stub(), &tx);
 
         assert_eq!(app.chat_input.mode, InputMode::Prompt);
         assert_eq!(app.chat_input.input, text);
@@ -118,21 +118,6 @@ async fn pending_commands_preserve_draft_history_and_literal_prefixes() {
         undo_all(&mut app);
         assert!(app.chat_input.input.is_empty());
     }
-}
-
-#[tokio::test]
-async fn restoring_a_rejected_command_does_not_inherit_draft_history() {
-    let mut app = queued_app();
-    input::handle_paste(&mut app, "old draft".into());
-    assert!(app.chat_input.restore_edit(false));
-    app.pending_commands = vec!["/clear".into(), "/help".into()];
-    let (tx, _rx) = mpsc::channel(1);
-
-    assert!(!submission::flush_pending(&mut app, &stub(), &tx));
-
-    assert_eq!(app.chat_input.full_text(), "/clear");
-    assert!(!app.chat_input.restore_edit(true));
-    assert!(!app.chat_input.restore_edit(false));
 }
 
 #[test]

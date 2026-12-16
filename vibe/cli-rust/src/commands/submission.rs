@@ -21,8 +21,7 @@ use crate::{completion_manager, config, message_queue};
 
 pub(super) const NOTICE_TIMEOUT_SECS: u64 = 4;
 
-/// Replay slash commands deferred while the session was starting.
-/// Returns true if a deferred `/exit` was replayed, so the caller can quit.
+/// Run the deferred slash command once nothing holds it back; true when it ran. The event loop calls it after every event.
 pub fn flush_pending(
     app: &mut App,
     client: &Arc<Client>,
@@ -30,50 +29,81 @@ pub fn flush_pending(
 ) -> bool {
     // Nothing was deferred: leave input and completions untouched so a bare
     // Ready does not reopen a dismissed popup.
-    if app.pending_commands.is_empty() {
+    let Some(command) = app.pending_command.as_deref().map(parse) else {
+        return false;
+    };
+    if command.is_some_and(|command| must_wait(app, command)) {
         return false;
     }
-    let pending = std::mem::take(&mut app.pending_commands);
-    // Preserve text typed after the commands were deferred; replay must not
-    // clear it or record it in history (history.add skips the empty string
-    // that run_command's clear_and_remember sees).
+    let (Some(value), Some(command)) = (app.pending_command.take(), command) else {
+        return false;
+    };
+    replay(app, client, config_tx, command, &value);
+    true
+}
+
+/// Tab: run the deferred command now, interrupting the turn it waits for; the server holds the queued prompts.
+pub fn run_pending_now(
+    app: &mut App,
+    client: &Arc<Client>,
+    config_tx: &mpsc::Sender<config::Loaded>,
+) -> bool {
+    if !tab_runs_pending(app) {
+        return false;
+    }
+    let Some(value) = app.pending_command.take() else {
+        return false;
+    };
+    let Some(command) = parse(&value) else {
+        return true;
+    };
+    if matches!(app.session.status, Status::Generating { .. }) {
+        interrupt_turn(app, client);
+    }
+    replay(app, client, config_tx, command, &value);
+    true
+}
+
+/// Whether Tab runs the deferred command, as its `Tab to run it now` hint says: Esc on the composer would
+/// cancel it, and only a turn or queued prompts hold it, not startup, a goal, a compaction or a shell.
+pub fn tab_runs_pending(app: &App) -> bool {
+    app.pending_command.is_some()
+        && crate::input::composer_reachable(app)
+        && crate::input::esc::step(app) == crate::input::esc::Step::CancelCommand
+        && !matches!(app.session.status, Status::Starting | Status::Failed)
+        && !app.compacting
+        && !super::clear::in_flight(app)
+        && !app.session.take_back_sent
+        && !shell_in_flight(app)
+        && !super::compact_queue::goal_running(app)
+}
+
+/// Whether `command` waits: the session is starting, or a turn, a goal, a compaction, queued prompts or a shell come first.
+fn must_wait(app: &App, command: &str) -> bool {
+    let idle_only = !is_side_channel(command);
+    matches!(app.session.status, Status::Starting | Status::Failed)
+        || app.session.take_back_sent
+        || super::clear::in_flight(app)
+        || command_hint(app, command).is_some()
+        // Between a goal's turns the session looks idle for a moment.
+        || (idle_only && (shell_in_flight(app) || super::compact_queue::goal_running(app)))
+}
+
+/// Run a deferred command without touching the draft typed since: no clear, no history entry.
+fn replay(
+    app: &mut App,
+    client: &Arc<Client>,
+    config_tx: &mpsc::Sender<config::Loaded>,
+    command: &str,
+    value: &str,
+) {
+    // history.add skips the empty string that run_command's clear_and_remember sees.
     let saved_draft = crate::edit_history::Snapshot::capture(&app.chat_input);
     let saved_history = std::mem::take(&mut app.chat_input.edit_history);
-    let mut saved_input = app.chat_input.full_text();
-    let mut restore_rejected = false;
-    // The first rejected input refills an empty composer.
-    let mut reject = |app: &mut App, value: String, message: String| {
-        if saved_input.is_empty() {
-            saved_input = value;
-            restore_rejected = true;
-        }
-        crate::ui::notice::show_sticky(app, Severity::Warning, &message);
-    };
-    for value in pending {
-        let Some(command) = parse(&value) else {
-            continue;
-        };
-        // A queued prompt may have started a turn before deferred commands replay.
-        if let Some(hint) = command_hint(app, command) {
-            reject(
-                app,
-                value,
-                format!("Slash commands cannot be queued — {hint}"),
-            );
-            continue;
-        }
-        if dispatch::run_command(app, client, config_tx, command, &value) {
-            return true;
-        }
-    }
-    if restore_rejected {
-        app.chat_input.load_full_text(saved_input);
-    } else {
-        saved_draft.restore(&mut app.chat_input);
-        app.chat_input.edit_history = saved_history;
-    }
+    dispatch::run_command(app, client, config_tx, command, value);
+    saved_draft.restore(&mut app.chat_input);
+    app.chat_input.edit_history = saved_history;
     completion_manager::input_changed(app);
-    false
 }
 
 /// Submit the chat input contents; true means the application should exit.
@@ -139,29 +169,38 @@ pub fn submit(
     }
     match classified {
         ClassifiedInput::SlashCommand { command } => {
-            // Defer every slash command until the session is ready: nothing
-            // dispatches before it.
-            if matches!(app.session.status, Status::Starting) {
-                clear_and_remember(app, &value);
-                app.pending_commands.push(value);
-                return false;
+            // Quitting needs no session: `/exit` takes over at once, as Ctrl+C does.
+            if command == "/exit" {
+                return dispatch::run_command(app, client, config_tx, command, &value);
             }
             if !is_side_channel(command) && reject_while_shell_runs(app, &value) {
                 return false;
             }
-            if let Some(hint) = command_hint(app, command) {
-                reject_input(
-                    app,
-                    &value,
-                    format!("Slash commands cannot be queued — {hint}"),
-                );
+            // A busy `/compact` keeps its own queue, a barrier for the prompts typed after it.
+            let starting = matches!(app.session.status, Status::Starting);
+            if let Some(hint) =
+                command_hint(app, command).filter(|_| command == "/compact" && !starting)
+            {
+                if super::compact_queue::queue(app, &value) {
+                    clear_and_remember(app, &value);
+                    crate::telemetry::slash_command_used(app, command, "builtin");
+                } else {
+                    let message = format!("Slash commands cannot be queued — {hint}");
+                    reject_input(app, &value, message);
+                }
+                return false;
+            }
+            // A command that cannot run yet waits in one slot, replacing the one there, until the session is free.
+            if must_wait(app, command) {
+                clear_and_remember(app, &value);
+                app.pending_command = Some(value);
                 return false;
             }
             return dispatch::run_command(app, client, config_tx, command, &value);
         }
         ClassifiedInput::Skill { command, name } => {
-            if message_queue::mutation_in_flight(app) {
-                if message_queue::defer_prompt(app, Prompt::marked(command, chips)) {
+            if defers_prompts(app) {
+                if defer_prompt(app, Prompt::marked(command, chips)) {
                     clear_and_remember(app, &value);
                     crate::telemetry::slash_command_used(app, &name, "skill");
                 }
@@ -202,8 +241,8 @@ pub fn submit(
             );
         }
         ClassifiedInput::Prompt { text } => {
-            if message_queue::mutation_in_flight(app) {
-                if message_queue::defer_prompt(app, Prompt::marked(text, chips)) {
+            if defers_prompts(app) {
+                if defer_prompt(app, Prompt::marked(text, chips)) {
                     clear_and_remember(app, &value);
                     record_loop_usage(app, &value);
                 }
@@ -214,6 +253,23 @@ pub fn submit(
                 message_queue::resume(app, client);
             }
         }
+    }
+    false
+}
+
+/// A queue mutation or a `/clear` is in flight: a prompt waits in the deferred slot.
+fn defers_prompts(app: &App) -> bool {
+    message_queue::mutation_in_flight(app) || super::clear::in_flight(app)
+}
+
+/// Hold one prompt until the in-flight mutation or `/clear` lands; a refused one stays in the composer.
+fn defer_prompt(app: &mut App, prompt: Prompt) -> bool {
+    if !super::clear::refuses_prompts(app) && message_queue::defer_prompt(app, prompt) {
+        return true;
+    }
+    if super::clear::in_flight(app) {
+        let text = "Wait for the new conversation to start before sending another prompt.";
+        crate::ui::notice::show(app, Severity::Information, text, NOTICE_TIMEOUT_SECS);
     }
     false
 }
@@ -285,6 +341,9 @@ fn idle_hint(app: &App, drops_queue: bool) -> Option<&'static str> {
 
 /// Why a non-side-channel command or a shell command cannot run now.
 fn reject_hint(app: &App) -> Option<&'static str> {
+    if super::clear::in_flight(app) {
+        return Some("wait for the new conversation to start.");
+    }
     if working(app) {
         return Some("wait for the current job to finish.");
     }
@@ -294,9 +353,11 @@ fn reject_hint(app: &App) -> Option<&'static str> {
     (!app.queue.is_empty()).then_some("wait for the current job to finish.")
 }
 
-/// A turn or a compaction is running.
+/// A turn, a compaction or a `/clear` is running.
 fn working(app: &App) -> bool {
-    matches!(app.session.status, Status::Generating { .. }) || app.compacting
+    matches!(app.session.status, Status::Generating { .. })
+        || app.compacting
+        || super::clear::in_flight(app)
 }
 
 pub(super) fn clear_and_remember(app: &mut App, value: &str) {
@@ -321,6 +382,7 @@ fn remember(app: &mut App, value: &str) {
 /// drop the loading spinner, and mount the local interrupt marker. A turn the
 /// server has not started yet has no id: interrupt it once it starts.
 pub fn interrupt_turn(app: &mut App, client: &Arc<Client>) {
+    super::compact_queue::drop_queued(app, client, None);
     let unstarted = app.session.active_turn_id.is_none();
     app.set_status(Status::Ready);
     if unstarted && crate::message_queue::interrupt_pending(app) {
@@ -350,6 +412,7 @@ pub fn send_interrupt(app: &mut App, client: &Arc<Client>) {
         return;
     };
     app.set_active_turn(None);
+    app.session.interrupted_turn = Some(turn_id.clone());
     let client = client.clone();
     crate::work::spawn(async move {
         let params = TurnInterruptParams {

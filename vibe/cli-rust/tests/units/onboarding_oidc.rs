@@ -1,11 +1,16 @@
 //! OIDC opt-in, wire contracts, and credential-free completion.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::backend::TestBackend;
+use ratatui::layout::Rect;
+use ratatui::Terminal;
 use serde_json::json;
+use vibe_rs::app::App;
 use vibe_rs::setup::auth::oidc::{OidcPoll, OidcStart, OidcStatus};
-use vibe_rs::setup::auth::rpc::SetupStatus;
+use vibe_rs::setup::auth::rpc::{OidcFlow, SetupStatus};
 use vibe_rs::setup::auth::sign_in_flow::{SignInEvent, SignInStatus};
 use vibe_rs::setup::wizard::context::OnboardingContext;
+use vibe_rs::setup::wizard::paint;
 use vibe_rs::setup::wizard::sign_in::{apply_sign_in_event, SUCCESS_DWELL};
 use vibe_rs::setup::wizard::{
     screens, submit, Action, BrowserSignInState, OnboardingState, Screen, SignInVariant,
@@ -151,6 +156,8 @@ fn oidc_preserves_inference_config_through_retry_and_manual_entry() {
             &mut state.browser_sign_in,
             SignInEvent::Failed {
                 message: "Sign-in failed.".into(),
+                error_type: None,
+                error_reason: None,
             },
         );
         assert!(matches!(
@@ -182,43 +189,186 @@ fn oidc_flag_defaults_false_and_is_omitted_for_legacy_status() {
     let frame = super::fixture()["statusResponse"].clone();
     let status: SetupStatus = serde_json::from_value(frame).unwrap();
     assert!(!status.oidc_enabled);
+    assert_eq!(status.oidc_flow, None);
     assert_eq!(status.allow_mistral_api_key_setup, None);
-    assert!(OnboardingContext::from_status(&status).allow_mistral_api_key_setup);
+    assert_eq!(status.provider.allow_mistral_api_key_setup, None);
+    let ctx = OnboardingContext::from_status(&status);
+    assert_eq!(ctx.provider.allow_mistral_api_key_setup, None);
+    assert_eq!(ctx.oidc_flow, None);
+    assert!(!ctx.uses_oidc_device_flow());
     let serialized = serde_json::to_value(status).unwrap();
     assert!(serialized.get("oidcEnabled").is_none());
+    assert!(serialized.get("oidcFlow").is_none());
     assert!(serialized.get("allowMistralApiKeySetup").is_none());
+    assert!(serialized["provider"]
+        .get("allowMistralApiKeySetup")
+        .is_none());
+}
+
+#[test]
+fn oidc_flow_round_trips_tolerates_unknown_and_gates_device_copy() {
+    let mut frame = super::fixture()["statusResponse"].clone();
+    frame["oidcEnabled"] = json!(true);
+    frame["oidcFlow"] = json!("device");
+    let device_status: SetupStatus = serde_json::from_value(frame.clone()).unwrap();
+    assert_eq!(device_status.oidc_flow, Some(OidcFlow::Device));
+    assert_eq!(
+        serde_json::to_value(&device_status).unwrap()["oidcFlow"],
+        "device"
+    );
+    let device_ctx = OnboardingContext::from_status(&device_status);
+    assert_eq!(device_ctx.oidc_flow, Some(OidcFlow::Device));
+    assert!(device_ctx.uses_oidc_device_flow());
+
+    // A pinned console never runs OIDC, so device copy stays off even if oidcFlow=device.
+    let mut pinned = device_ctx.clone();
+    pinned.pinned_console_url = Some("https://console.acme.internal".into());
+    assert!(!pinned.uses_oidc_device_flow());
+
+    // Browser flow keeps browser copy.
+    frame["oidcFlow"] = json!("browser");
+    let browser_status: SetupStatus = serde_json::from_value(frame.clone()).unwrap();
+    let browser_ctx = OnboardingContext::from_status(&browser_status);
+    assert_eq!(browser_ctx.oidc_flow, Some(OidcFlow::Browser));
+    assert!(!browser_ctx.uses_oidc_device_flow());
+
+    // ADR 0014: an unknown future oidcFlow value deserializes cleanly and falls back to browser copy.
+    frame["oidcFlow"] = json!("future_flow");
+    let unknown_status: SetupStatus = serde_json::from_value(frame).unwrap();
+    assert_eq!(unknown_status.oidc_flow, Some(OidcFlow::Unknown));
+    let unknown_ctx = OnboardingContext::from_status(&unknown_status);
+    assert_eq!(unknown_ctx.oidc_flow, Some(OidcFlow::Unknown));
+    assert!(!unknown_ctx.uses_oidc_device_flow());
+}
+
+fn render_wizard_text(wizard: &mut OnboardingState) -> String {
+    let mut app = App::default();
+    let (width, height) = (80, 28);
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|frame| paint::draw(&mut app, wizard, frame, Rect::new(0, 0, width, height)))
+        .unwrap();
+    (0..height)
+        .map(|y| {
+            (0..width)
+                .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn onboarding_renders_device_flow_copy_only_when_device_flow_is_active() {
+    for screen in [Screen::AuthMethod, Screen::SignInTarget] {
+        let mut device = OnboardingState {
+            open: true,
+            screen,
+            ..OnboardingState::default()
+        };
+        device.context.oidc_enabled = true;
+        device.context.oidc_flow = Some(OidcFlow::Device);
+        let text = render_wizard_text(&mut device);
+        assert!(!text.contains("Launch browser"), "{text}");
+        if screen == Screen::AuthMethod {
+            assert!(text.contains("Sign in with a device code"), "{text}");
+            assert!(
+                text.contains("Open a link in any browser to sign in and finish setup."),
+                "{text}"
+            );
+        } else {
+            assert!(text.contains("Where do you sign in?"), "{text}");
+            assert!(
+                text.contains("Sign in to Mistral AI Studio with a code in any browser."),
+                "{text}"
+            );
+            assert!(!text.contains("Sign in with a device code"), "{text}");
+        }
+
+        for (oidc_enabled, flow, pinned) in [
+            (false, Some(OidcFlow::Device), None),
+            (true, Some(OidcFlow::Browser), None),
+            (true, Some(OidcFlow::Unknown), None),
+            (true, None, None),
+            (
+                true,
+                Some(OidcFlow::Device),
+                Some("https://console.acme.internal"),
+            ),
+        ] {
+            let mut browser = OnboardingState {
+                open: true,
+                screen,
+                ..OnboardingState::default()
+            };
+            browser.context.oidc_enabled = oidc_enabled;
+            browser.context.oidc_flow = flow;
+            browser.context.pinned_console_url = pinned.map(str::to_owned);
+            let text = render_wizard_text(&mut browser);
+            assert!(text.contains("Launch browser"), "{text}");
+            assert!(!text.contains("Sign in with a device code"), "{text}");
+            assert!(!text.contains("with a code in any browser"), "{text}");
+        }
+    }
 }
 
 #[test]
 fn oidc_enabled_round_trips_and_seeds_context() {
     let mut frame = super::fixture()["statusResponse"].clone();
     frame["oidcEnabled"] = json!(true);
-    // Older servers omit `allowMistralApiKeySetup`: falls back to `!oidc_enabled`.
+    // Older servers omit per-provider `allowMistralApiKeySetup`: leave it
+    // `None` so non-Mistral or pinned-console providers are never falsely
+    // blocked client-side (the server remains authoritative on store).
     let legacy_status: SetupStatus = serde_json::from_value(frame.clone()).unwrap();
     let legacy_ctx = OnboardingContext::from_status(&legacy_status);
     assert!(legacy_ctx.oidc_enabled);
-    assert!(!legacy_ctx.allow_mistral_api_key_setup);
+    assert_eq!(legacy_ctx.provider.allow_mistral_api_key_setup, None);
     assert_eq!(
         serde_json::to_value(legacy_status).unwrap()["oidcEnabled"],
         true
     );
 
-    // Server explicitly allowing API-key setup while rollout flag is on
-    // (persisted `api_key` mechanism).
-    frame["allowMistralApiKeySetup"] = json!(true);
-    let allowed_status: SetupStatus = serde_json::from_value(frame.clone()).unwrap();
-    let allowed_ctx = OnboardingContext::from_status(&allowed_status);
-    assert!(allowed_ctx.oidc_enabled);
-    assert!(allowed_ctx.allow_mistral_api_key_setup);
+    // Top-level `allowMistralApiKeySetup` alone is preserved on `SetupStatus`
+    // for wire compatibility without overriding a provider that omitted it.
+    frame["allowMistralApiKeySetup"] = json!(false);
+    let top_level_only: SetupStatus = serde_json::from_value(frame.clone()).unwrap();
+    assert_eq!(top_level_only.allow_mistral_api_key_setup, Some(false));
     assert_eq!(
-        serde_json::to_value(allowed_status).unwrap()["allowMistralApiKeySetup"],
-        true
+        OnboardingContext::from_status(&top_level_only)
+            .provider
+            .allow_mistral_api_key_setup,
+        None
+    );
+    assert_eq!(
+        serde_json::to_value(top_level_only).unwrap()["allowMistralApiKeySetup"],
+        false
     );
 
-    // Server explicitly blocking API-key setup in OIDC mode.
-    frame["allowMistralApiKeySetup"] = json!(false);
+    // Per-provider `allowMistralApiKeySetup` seeds the provider view directly
+    // and is omitted when submitting choices back to the server.
+    frame["provider"]["allowMistralApiKeySetup"] = json!(true);
+    let per_provider_status: SetupStatus = serde_json::from_value(frame.clone()).unwrap();
+    let per_provider_ctx = OnboardingContext::from_status(&per_provider_status);
+    assert_eq!(
+        per_provider_ctx.provider.allow_mistral_api_key_setup,
+        Some(true)
+    );
+    let mut state = OnboardingState::default();
+    vibe_rs::setup::wizard::seed(&mut state, &per_provider_status);
+    let submitted = serde_json::to_value(submit::choices(&state)).unwrap();
+    assert!(submitted["provider"]
+        .get("allowMistralApiKeySetup")
+        .is_none());
+
+    // Server explicitly blocking API-key setup on the provider view.
+    frame["provider"]["allowMistralApiKeySetup"] = json!(false);
     let blocked_status: SetupStatus = serde_json::from_value(frame).unwrap();
-    assert!(!OnboardingContext::from_status(&blocked_status).allow_mistral_api_key_setup);
+    assert_eq!(
+        OnboardingContext::from_status(&blocked_status)
+            .provider
+            .allow_mistral_api_key_setup,
+        Some(false)
+    );
 }
 
 #[test]
@@ -236,6 +386,8 @@ fn oidc_completed_submits_choices_after_the_success_dwell() {
         &mut state,
         SignInEvent::OidcCompleted {
             cli_auth_mechanism: Some(vibe_rs::server::CliAuthMechanism::Oidc),
+            stored_api_key_removal: None,
+            shell_api_key_preserved: false,
         },
     );
     let (at, action) = state.finished.as_ref().expect("armed");
@@ -344,6 +496,8 @@ fn oidc_device_flow_wire_and_state_folding() {
         &mut state,
         SignInEvent::Failed {
             message: "OIDC issuer does not support the device authorization flow".into(),
+            error_type: None,
+            error_reason: None,
         },
     );
     assert!(state.device_flow);
@@ -394,6 +548,8 @@ fn oidc_device_flow_wire_and_state_folding() {
         &mut state,
         SignInEvent::Failed {
             message: "OIDC device code expired; retry sign-in".into(),
+            error_type: None,
+            error_reason: None,
         },
     );
     assert_eq!(state.variant, SignInVariant::Error);
@@ -414,5 +570,258 @@ fn oidc_device_flow_wire_and_state_folding() {
     assert_eq!(
         fallback_state.sign_in_url.as_deref(),
         Some("https://auth.mistral.ai/authorize")
+    );
+}
+
+#[test]
+fn provider_choice_third_party_api_key_esc_returns_to_provider_choice_under_oidc() {
+    let mut frame = super::fixture()["statusResponse"].clone();
+    frame["oidcEnabled"] = json!(true);
+    frame["supportsBrowserSignIn"] = json!(false);
+    frame["provider"]["name"] = json!("openai");
+    frame["provider"]["apiKeyEnvVar"] = json!("OPENAI_API_KEY");
+    frame["provider"]["browserAuthBaseUrl"] = serde_json::Value::Null;
+    frame["provider"]["browserAuthApiBaseUrl"] = serde_json::Value::Null;
+    frame["mistralProvider"] = super::fixture()["statusResponse"]["provider"].clone();
+    let status: SetupStatus = serde_json::from_value(frame).unwrap();
+    let mut state = OnboardingState {
+        offers_provider_choice: true,
+        screen: Screen::ProviderChoice,
+        ..Default::default()
+    };
+    vibe_rs::setup::wizard::seed(&mut state, &status);
+    state.screen = Screen::ProviderChoice;
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    // Select the third-party provider (index 1) -> lands on Screen::ApiKey.
+    screens::handle_key(&mut state, key(KeyCode::Down));
+    screens::handle_key(&mut state, key(KeyCode::Enter));
+    assert_eq!(state.screen, Screen::ApiKey);
+    // Pressing Esc returns to ProviderChoice, not AuthMethod.
+    screens::handle_key(&mut state, key(KeyCode::Esc));
+    assert_eq!(state.screen, Screen::ProviderChoice);
+}
+
+#[test]
+fn esc_and_manual_keys_are_ignored_during_finishing_setup_until_failure() {
+    let mut state = OnboardingState {
+        open: true,
+        screen: Screen::BrowserSignIn,
+        ..Default::default()
+    };
+    state.context.oidc_enabled = true;
+    state.config = state.context.clone();
+    apply_sign_in_event(
+        &mut state.browser_sign_in,
+        SignInEvent::Started {
+            sign_in_url: "https://auth.mistral.ai/authorize?state=test".into(),
+        },
+    );
+    state.browser_sign_in.show_url_help = true;
+    apply_sign_in_event(
+        &mut state.browser_sign_in,
+        SignInEvent::StatusChanged(SignInStatus::Waiting),
+    );
+    assert!(!state.browser_sign_in.is_finishing());
+
+    apply_sign_in_event(
+        &mut state.browser_sign_in,
+        SignInEvent::StatusChanged(SignInStatus::Exchanging),
+    );
+    assert!(state.browser_sign_in.is_finishing());
+
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    assert!(screens::handle_key(&mut state, key(KeyCode::Esc)).is_none());
+    assert_eq!(state.screen, Screen::BrowserSignIn);
+    assert!(screens::handle_key(&mut state, key(KeyCode::Char('m'))).is_none());
+    assert_eq!(state.screen, Screen::BrowserSignIn);
+    assert!(screens::handle_key(&mut state, key(KeyCode::Char('c'))).is_none());
+    assert_eq!(state.screen, Screen::BrowserSignIn);
+    assert!(matches!(
+        screens::handle_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)
+        ),
+        Some(Action::Cancel)
+    ));
+
+    let finishing_frame = render_wizard_text(&mut state);
+    assert!(finishing_frame.contains("Finishing setup..."));
+    assert!(finishing_frame.contains("Ctrl+C quit"));
+    assert!(!finishing_frame.contains("Esc"));
+    assert!(!finishing_frame.contains("copy this URL"));
+
+    // If token exchange or storage fails during step 3, recovery keys unlock again.
+    apply_sign_in_event(
+        &mut state.browser_sign_in,
+        SignInEvent::Failed {
+            message: "Token exchange failed.".into(),
+            error_type: None,
+            error_reason: None,
+        },
+    );
+    assert!(!state.browser_sign_in.is_finishing());
+    let failed_frame = render_wizard_text(&mut state);
+    assert!(failed_frame.contains("Token exchange failed."));
+    assert!(failed_frame.contains("Esc"));
+    assert!(matches!(
+        screens::handle_key(&mut state, key(KeyCode::Char('r'))),
+        Some(Action::RetrySignIn)
+    ));
+    assert!(matches!(
+        screens::handle_key(&mut state, key(KeyCode::Esc)),
+        Some(Action::AbortSignIn)
+    ));
+    assert_eq!(state.screen, Screen::SignInTarget);
+}
+
+#[test]
+fn esc_is_ignored_during_device_finishing_and_success_dwell() {
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let mut device = OnboardingState {
+        open: true,
+        screen: Screen::BrowserSignIn,
+        ..Default::default()
+    };
+    apply_sign_in_event(
+        &mut device.browser_sign_in,
+        SignInEvent::DeviceCodeReady {
+            verification_uri: "https://auth.mistral.ai/device".into(),
+            verification_uri_complete: None,
+            user_code: "WDJB-MJHT".into(),
+        },
+    );
+    apply_sign_in_event(
+        &mut device.browser_sign_in,
+        SignInEvent::StatusChanged(SignInStatus::Exchanging),
+    );
+    assert!(device.browser_sign_in.is_finishing());
+    assert!(screens::handle_key(&mut device, key(KeyCode::Esc)).is_none());
+    assert!(screens::handle_key(&mut device, key(KeyCode::Char('m'))).is_none());
+    assert!(screens::handle_key(&mut device, key(KeyCode::Char('c'))).is_none());
+    assert_eq!(device.screen, Screen::BrowserSignIn);
+    let frame = render_wizard_text(&mut device);
+    assert!(frame.contains("Finishing setup..."));
+    assert!(frame.contains("Ctrl+C quit"));
+    assert!(!frame.contains("Press c to copy the link."));
+    assert!(!frame.contains("Esc"));
+
+    apply_sign_in_event(
+        &mut device.browser_sign_in,
+        SignInEvent::StatusChanged(SignInStatus::Completed),
+    );
+    apply_sign_in_event(
+        &mut device.browser_sign_in,
+        SignInEvent::OidcCompleted {
+            cli_auth_mechanism: Some(vibe_rs::server::CliAuthMechanism::Oidc),
+            stored_api_key_removal: None,
+            shell_api_key_preserved: false,
+        },
+    );
+    assert!(device.browser_sign_in.is_finishing());
+    assert!(screens::handle_key(&mut device, key(KeyCode::Esc)).is_none());
+    assert_eq!(device.screen, Screen::BrowserSignIn);
+    let success_frame = render_wizard_text(&mut device);
+    assert!(success_frame.contains("Sign-in complete"));
+    assert!(success_frame.contains("Ctrl+C quit"));
+    assert!(!success_frame.contains("Esc"));
+}
+
+#[test]
+fn late_oidc_completed_after_failure_transitions_to_success_and_locks_retry() {
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let mut state = OnboardingState {
+        open: true,
+        screen: Screen::BrowserSignIn,
+        ..Default::default()
+    };
+    apply_sign_in_event(
+        &mut state.browser_sign_in,
+        SignInEvent::Started {
+            sign_in_url: "https://auth.mistral.ai/authorize?state=late".into(),
+        },
+    );
+    apply_sign_in_event(
+        &mut state.browser_sign_in,
+        SignInEvent::Failed {
+            message: "Browser sign-in expired.".into(),
+            error_type: None,
+            error_reason: None,
+        },
+    );
+    assert_eq!(state.browser_sign_in.variant, SignInVariant::Error);
+    assert!(matches!(
+        screens::handle_key(&mut state, key(KeyCode::Char('r'))),
+        Some(Action::RetrySignIn)
+    ));
+
+    // Late OidcCompleted without StatusChanged(Completed) (e.g. from bounded cancel-and-check).
+    apply_sign_in_event(
+        &mut state.browser_sign_in,
+        SignInEvent::OidcCompleted {
+            cli_auth_mechanism: Some(vibe_rs::server::CliAuthMechanism::Oidc),
+            stored_api_key_removal: None,
+            shell_api_key_preserved: false,
+        },
+    );
+    assert_eq!(state.browser_sign_in.variant, SignInVariant::Success);
+    assert_eq!(
+        state.browser_sign_in.step,
+        vibe_rs::setup::wizard::SignInStep::Finish
+    );
+    assert!(state.browser_sign_in.is_finishing());
+    assert!(screens::handle_key(&mut state, key(KeyCode::Char('r'))).is_none());
+    assert!(screens::handle_key(&mut state, key(KeyCode::Esc)).is_none());
+    assert!(screens::handle_key(&mut state, key(KeyCode::Char('m'))).is_none());
+    assert!(screens::handle_key(&mut state, key(KeyCode::Char('c'))).is_none());
+    assert!(matches!(
+        screens::handle_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)
+        ),
+        Some(Action::Cancel)
+    ));
+    let frame = render_wizard_text(&mut state);
+    assert!(frame.contains("Sign-in complete"));
+    assert!(frame.contains("Ctrl+C quit"));
+    assert!(!frame.contains("Esc"));
+}
+
+#[test]
+fn shell_override_banner_clarifies_oidc_precedence_when_oidc_active() {
+    let collapse = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut state = OnboardingState {
+        open: true,
+        screen: Screen::AuthMethod,
+        ..Default::default()
+    };
+    state.context.oidc_enabled = true;
+    state.context.shell_key_override = Some("MISTRAL_API_KEY".into());
+
+    let auth_frame = collapse(&render_wizard_text(&mut state));
+    assert!(
+        auth_frame.contains("uses OIDC in Vibe without changing MISTRAL_API_KEY."),
+        "{auth_frame}"
+    );
+    assert!(
+        auth_frame.contains("If you choose \"Use an API key\", the shell value still overrides it"),
+        "{auth_frame}"
+    );
+
+    state.screen = Screen::SignInTarget;
+    let target_frame = collapse(&render_wizard_text(&mut state));
+    assert!(
+        target_frame.contains("uses OIDC in Vibe without changing MISTRAL_API_KEY."),
+        "{target_frame}"
+    );
+    assert!(
+        target_frame.contains("If you choose \"Other\", the shell value still overrides it"),
+        "{target_frame}"
+    );
+
+    state.screen = Screen::ApiKey;
+    let api_key_frame = collapse(&render_wizard_text(&mut state));
+    assert!(
+        api_key_frame.contains("overrides the key saved by setup"),
+        "{api_key_frame}"
     );
 }

@@ -2056,9 +2056,10 @@ def test_projects_approval_callback_with_the_same_semantic_call_detail() -> None
     assert projected.related_entry_id == "effect-action-1"
 
 
-def test_projects_unified_web_search_result() -> None:
+@pytest.mark.parametrize("tool_name", ["web_search", "vibe.web_search"])
+def test_projects_unified_web_search_result(tool_name: str) -> None:
     entry = _effect(
-        "web_search",
+        tool_name,
         {"query": "mistral ai"},
         result={
             "structured_content": {
@@ -2072,10 +2073,12 @@ def test_projects_unified_web_search_result() -> None:
         },
     )
 
+    assert unified_tool_category(entry) == "web_search"
     projected = project_unified_history_entry(entry)
 
     assert isinstance(projected, PublicEffectEntry)
     assert isinstance(projected.detail, WebSearchEffectDetail)
+    assert projected.detail.tool_name == tool_name
     assert projected.detail.input is not None
     assert projected.detail.input.query == "mistral ai"
     assert projected.detail.display.verb == "Searching"
@@ -3326,3 +3329,48 @@ def test_an_unknown_goal_status_stays_generic():
 
     # Assert
     assert projected == entry
+
+
+def test_projects_unwrapped_read_file_result_with_string_content() -> None:
+    entry = _effect(
+        "file_system.read_file",
+        {"path": "src/main.py", "offset": 0, "limit": None},
+        result={
+            "path": "/workspace/src/main.py",
+            "content": "hello\nworld\n",
+            "file_size_bytes": 12,
+            "returned_bytes": 12,
+            "offset": 0,
+            "lines_read": 2,
+            "was_truncated": False,
+        },
+    )
+
+    projected = project_unified_history_entry(entry)
+
+    assert isinstance(projected, PublicEffectEntry)
+    assert isinstance(projected.detail, FileReadEffectDetail)
+    assert isinstance(projected.state, CompletedEffectState)
+    assert FileReadEffectOutput.model_validate(projected.state.output) == (
+        FileReadEffectOutput(
+            file_path="/workspace/src/main.py",
+            content="hello\nworld\n",
+            num_lines=2,
+            start_line=1,
+            requested_offset=None,
+            requested_limit=None,
+            was_truncated=False,
+        )
+    )
+
+
+def test_unwrapped_tool_result_envelope_hoists_meta() -> None:
+    envelope = _unified_tool_projection._ToolResultEnvelope.model_validate({
+        "path": "/workspace/note.txt",
+        "content": "hello",
+        "_meta": {"source": "target"},
+    })
+
+    assert envelope.structured_content["content"] == "hello"
+    assert envelope.meta == {"source": "target"}
+    assert envelope.content == []

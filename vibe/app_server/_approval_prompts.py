@@ -16,7 +16,7 @@ from typing import cast
 from pydantic import JsonValue
 
 from vibe.app_server.approvals import OpenApproval, RuleAnswer, UserAnswer
-from vibe.app_server.approvals._tools import GatedTool, vibe_tool_name
+from vibe.app_server.approvals._tools import GatedTool
 from vibe.app_server.approvals.gate import UserChoice
 from vibe.app_server.models import ApprovalCallbackOutput, ApprovalDecisionType
 
@@ -56,6 +56,10 @@ class ShownApproval:
     expired_reason: str | None = None
 
 
+class ApprovalAnswerConflictError(RuntimeError):
+    """Raised when a second answer to an approval differs from the first."""
+
+
 class ApprovalPrompts:
     """The gate's ``ApprovalPrompts``; tracks which approvals clients may see.
 
@@ -65,6 +69,7 @@ class ApprovalPrompts:
     def __init__(self, show: Callable[[str, str], None]) -> None:
         self._show = show
         self._shown: dict[str, ShownApproval] = {}
+        self._answered: dict[str, JsonValue] = {}
         self._listeners: list[Callable[[str, str], None]] = []
 
     def on_shown(self, listener: Callable[[str, str], None]) -> Callable[[], None]:
@@ -90,15 +95,17 @@ class ApprovalPrompts:
     ) -> UserAnswer:
         choices: list[str] | None = None
         gate: str | None = None
-        if rules.push_hold is not None:
+        if rules.git_hold is not None:
             gate = "guard"
             choices = (
                 list(_GUARD_SESSION_CHOICES)
-                if rules.push_hold.can_remember
+                if rules.git_hold.can_remember
                 else list(_NON_REMEMBERING_CHOICES)
             )
         shown = ShownApproval(
-            tool_name=vibe_tool_name(approval.tool_id),
+            # The runtime's ID, as a local Session's card names it: the card's
+            # scopes and wording are keyed by it (e.g. ``file_system.bash``).
+            tool_name=approval.tool_id,
             required_permissions=[dict(p) for p in rules.required_permissions],
             reason=reason or rules.reason,
             answer=asyncio.get_running_loop().create_future(),
@@ -117,8 +124,12 @@ class ApprovalPrompts:
     def answer(self, callback_id: str, output: ApprovalCallbackOutput) -> bool:
         """Take a client's answer to a shown prompt; False if not shown.
 
-        A repeated answer is accepted and ignored, like the runtime does.
+        A repeated identical answer succeeds; a different one raises
+        ``ApprovalAnswerConflictError``.
         """
+        dumped = output.model_dump(mode="json", by_alias=True)
+        if self.check_answered(callback_id, dumped, has_error=False):
+            return True
         shown = self._shown.get(callback_id)
         if (
             shown is None
@@ -128,12 +139,30 @@ class ApprovalPrompts:
             return False
         if not shown.answer.done():
             decision = output.decision
-            shown.output = output.model_dump(mode="json", by_alias=True)
+            shown.output = dumped
+            self._answered[callback_id] = dumped
             shown.answer.set_result(
                 UserAnswer(
                     cast(UserChoice, decision.type.value),
                     decision.path_scope.value if decision.path_scope else None,
                 )
+            )
+        return True
+
+    def check_answered(
+        self, callback_id: str, output: JsonValue | None, *, has_error: bool
+    ) -> bool:
+        """Return True if ``callback_id`` was already answered identically.
+
+        Returns False if no client answer was recorded. Raises
+        ``ApprovalAnswerConflictError`` if a different answer was recorded.
+        """
+        previous = self._answered.get(callback_id)
+        if previous is None:
+            return False
+        if has_error or output != previous:
+            raise ApprovalAnswerConflictError(
+                f"Callback {callback_id} already has another answer"
             )
         return True
 
@@ -147,4 +176,9 @@ class ApprovalPrompts:
         self._shown.pop(callback_id, None)
 
 
-__all__ = ["APPROVAL_SHOWN", "ApprovalPrompts", "ShownApproval"]
+__all__ = [
+    "APPROVAL_SHOWN",
+    "ApprovalAnswerConflictError",
+    "ApprovalPrompts",
+    "ShownApproval",
+]

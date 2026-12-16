@@ -80,7 +80,9 @@ class AcpCommandController:
         commands.sort(key=lambda command: command.name)
         await self._client().session_update(
             session_id=session.id,
-            update=AvailableCommandsUpdate(available_commands=commands),
+            update=AvailableCommandsUpdate(
+                session_update="available_commands_update", available_commands=commands
+            ),
         )
 
     def dollar_skill_to_slash(
@@ -211,7 +213,7 @@ class AcpCommandController:
             session_id=session.id, update=compact_start_update(call_id)
         )
         try:
-            await session.app_server.compact(instructions)
+            summary = await session.app_server.compact(instructions)
         except AppServerResponseError as exc:
             error = from_app_server_error(exc.error)
             await self._client().session_update(
@@ -220,8 +222,7 @@ class AcpCommandController:
             )
             raise error from exc
         await self._client().session_update(
-            session_id=session.id,
-            update=compact_end_update(call_id, "Conversation context compacted"),
+            session_id=session.id, update=compact_end_update(call_id, summary)
         )
         return PromptResponse(stop_reason="end_turn")
 

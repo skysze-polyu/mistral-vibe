@@ -167,6 +167,27 @@ def _agent(
             "Register your API Key",
             "Register your API Key inside Mistral Vibe",
         ),
+        (
+            OIDC,
+            _mistral_provider(api_base="https://api.eu.mistral.ai/v1"),
+            None,
+            "Sign in to Mistral",
+            "Sign in to Mistral in a terminal",
+        ),
+        (
+            OIDC,
+            _mistral_provider(api_base="https://api.us.mistral.ai/v1"),
+            None,
+            "Sign in to Mistral",
+            "Sign in to Mistral in a terminal",
+        ),
+        (
+            OIDC,
+            _mistral_provider(api_base="https://api.ap.mistral.ai/v1"),
+            None,
+            "Register your API Key",
+            "Register your API Key inside Mistral Vibe",
+        ),
     ],
 )
 async def test_terminal_auth_method_follows_the_sign_in_method(
@@ -221,6 +242,24 @@ async def test_terminal_auth_method_follows_the_sign_in_method(
         (
             OIDC,
             _mistral_provider(api_key_env_var="CUSTOM_MISTRAL_API_KEY"),
+            None,
+            "Missing API key for mistral provider.",
+        ),
+        (
+            OIDC,
+            _mistral_provider(api_base="https://api.eu.mistral.ai/v1"),
+            None,
+            "Sign in to Mistral to continue.",
+        ),
+        (
+            OIDC,
+            _mistral_provider(api_base="https://api.us.mistral.ai/v1"),
+            None,
+            "Sign in to Mistral to continue.",
+        ),
+        (
+            OIDC,
+            _mistral_provider(api_base="https://api.ap.mistral.ai/v1"),
             None,
             "Missing API key for mistral provider.",
         ),

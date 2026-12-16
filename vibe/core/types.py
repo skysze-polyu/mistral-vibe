@@ -112,6 +112,17 @@ def _readable_skill_pins(raw: Any) -> Any:
     return pins
 
 
+class UsageSnapshot(BaseModel):
+    """The last measured usage saved by the app server, compatible both ways."""
+
+    model_config = ConfigDict(extra="allow")
+
+    input_tokens: int = Field(ge=0)
+    output_tokens: int = Field(ge=0)
+    total_tokens: int = Field(ge=0)
+    cached_input_tokens: int = Field(default=0, ge=0)
+
+
 class SessionMetadata(BaseModel):
     """The app server's ``meta.json``, written by ``_session_data_store``.
 
@@ -171,6 +182,14 @@ class SessionMetadata(BaseModel):
     # opens, so a resume after the switch changed records the new path. ``None``
     # for sessions written before this field existed.
     runtime_path: Literal["session_api", "direct"] | None = None
+    # Last saved measurements, not crash-current usage. Older or unmeasured
+    # sessions omit them; a fork takes its own runtime's measurements.
+    token_usage: UsageSnapshot | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    context_usage: UsageSnapshot | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     # The context size the gauge last showed on the Session API path. Where the
     # Session API reports none (see ``_harness_usage``), the runtime's own state
     # keeps its reading; a reopened session starts from this one to keep it too.
@@ -185,6 +204,11 @@ class SessionMetadata(BaseModel):
     context_tokens_position: int | None = None
     # The session's runtime, fixed at creation; ``None`` (older sessions) is local.
     runtime: Literal["local", "target"] | None = None
+    # The preview of the session's first user message, already cut for display,
+    # which a target Session shows as its preview (its runtime's own is the last
+    # reply). ``None`` until the app server has seen that message, and for older
+    # sessions.
+    first_prompt_preview: str | None = None
     import_provenance: dict[str, JsonValue] | None = None
     created_worktree: WorktreeContext | None = None
     # The project the session was started in, written once; None for unstamped sessions.
@@ -192,6 +216,9 @@ class SessionMetadata(BaseModel):
     # Durable external work products (PRs/MRs) observed during this session.
     # Absent from sessions written before this field existed; defaults to [].
     artifacts: list[SessionArtifact] = Field(default_factory=list)
+    # PRs/MRs the user dismissed from the session: never recorded again. A
+    # fork, a rewind and a /clear replacement carry them over.
+    dismissed_artifacts: list[SessionArtifact] = Field(default_factory=list)
     worktrees: list[WorktreeArtifact] = Field(default_factory=list)
     owed_replies: list[OwedReply] = Field(default_factory=list)
     # Failed or interrupted turns that turn/retry re-ran, so clients drop their
@@ -202,6 +229,10 @@ class SessionMetadata(BaseModel):
     awaiting_answer_from: str | None = None
     # The session whose `start_session` started this one, attached or detached.
     spawned_by_session_id: str | None = None
+    # The session whose attached `start_session` started this one, which
+    # clients nest it under. The local runtime also keeps it in its own store;
+    # the target runtime keeps it only here.
+    started_by_session_id: str | None = None
     # The ids this session had before `/clear` gave it new ones, oldest first.
     earlier_session_ids: list[str] = Field(default_factory=list)
     # The session a `/clear` of this one started: another session's tools

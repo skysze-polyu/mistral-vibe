@@ -19,6 +19,8 @@ def _clicks(row: int, count: int) -> str:
     return f"\x1b[<0;16;{row}M\x1b[<0;16;{row}m" * count
 
 
+screen_contains = ("Copied",)
+
 timeline: Timeline = [
     "tell me a story\r",
     turn_started(),

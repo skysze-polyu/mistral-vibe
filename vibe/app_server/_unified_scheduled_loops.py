@@ -531,7 +531,7 @@ class UnifiedScheduledLoops:
     async def clear(self) -> int:
         async with self._lock:
             count = len(self._loops)
-            await self._commit([])
+            await self._commit([], create_missing=False)
             return count
 
     async def next_due_in(self, now: float | None = None) -> float:
@@ -644,6 +644,8 @@ class UnifiedScheduledLoops:
         self,
         loops: Sequence[ScheduledPrompt],
         origins: Mapping[str, LoopOrigin] | None = None,
+        *,
+        create_missing: bool = True,
     ) -> None:
         candidate = _StoredLoopsV1(loops=list(loops))
         ids = {loop.id for loop in candidate.loops}
@@ -654,13 +656,20 @@ class UnifiedScheduledLoops:
             ).items()
             if loop_id in ids
         }
-        await self._write(candidate, kept, self._stored_entries(kept, ids))
+        await self._write(
+            candidate,
+            kept,
+            self._stored_entries(kept, ids),
+            create_missing=create_missing,
+        )
 
     async def _write(
         self,
         candidate: _StoredLoopsV1,
         kept: dict[str, LoopOrigin],
         stored: dict[str, JsonValue],
+        *,
+        create_missing: bool = True,
     ) -> None:
         changed = {
             loop_id
@@ -675,7 +684,7 @@ class UnifiedScheduledLoops:
         origins_first = not changed & {loop.id for loop in self._loops}
         if write_origins and origins_first:
             await self._persist_origins(stored)
-        await self._persist(candidate)
+        await self._persist(candidate, create_missing=create_missing)
         self._loops = candidate.loops
         self._loaded = True
         self._unpersisted_defer_until = None
@@ -728,15 +737,22 @@ class UnifiedScheduledLoops:
                 stored[loop_id] = entry
         return stored
 
+    @staticmethod
+    def _prepare_store_file(path: Path) -> None:
+        path.parent.mkdir(parents=True, mode=PRIVATE_DIRECTORY_MODE, exist_ok=True)
+        # Scheduled loops reference session content, so the store file is
+        # created owner-only; an existing file keeps its current mode.
+        path.touch(mode=0o600, exist_ok=True)
+
     async def _persist_origins(self, origins: Mapping[str, JsonValue]) -> None:
         if not self._persistent():
             return
         path = self._origins_path
         try:
-            if not origins and not path.exists():
+            if not origins and not await asyncio.to_thread(path.exists):
                 return
-            path.parent.mkdir(parents=True, mode=PRIVATE_DIRECTORY_MODE, exist_ok=True)
-            path.touch(mode=0o600, exist_ok=True)
+            if origins:
+                await asyncio.to_thread(self._prepare_store_file, path)
             stored = _StoredOriginsV1(origins=dict(origins))
             payload = stored.model_dump_json(indent=2) + "\n"
             async with file_write_lock(path):
@@ -746,19 +762,24 @@ class UnifiedScheduledLoops:
                 f"Failed to persist scheduled loop origins at {path}: {exc}"
             ) from exc
 
-    async def _persist(self, stored: _StoredLoopsV1) -> None:
+    async def _persist(
+        self, stored: _StoredLoopsV1, *, create_missing: bool = True
+    ) -> None:
         if not self._persistent():
             return
         try:
-            self._path.parent.mkdir(
-                parents=True, mode=PRIVATE_DIRECTORY_MODE, exist_ok=True
-            )
-            # Scheduled loops reference session content, so the store file is
-            # created owner-only; an existing file keeps its current mode.
-            self._path.touch(mode=0o600, exist_ok=True)
+            # A removal must not recreate a session directory deleted concurrently.
+            if create_missing:
+                await asyncio.to_thread(self._prepare_store_file, self._path)
             payload = stored.model_dump_json(indent=2, exclude_none=True) + "\n"
             async with file_write_lock(self._path):
-                await atomic_replace(self._path, payload)
+                if not create_missing and not self._path.exists():
+                    return
+                try:
+                    await atomic_replace(self._path, payload)
+                except FileNotFoundError:
+                    if create_missing or self._path.parent.exists():
+                        raise
         except Exception as exc:
             raise ScheduledLoopStoreError(
                 f"Failed to persist scheduled loops at {self._path}: {exc}"

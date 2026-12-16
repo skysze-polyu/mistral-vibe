@@ -1,18 +1,21 @@
 """The local runtime host, and where a stored Session's runtime is recorded.
 
 Each Session's ``RuntimeHost`` is picked once: from the opt-in for a new one,
-from ``meta.json`` for a stored one. Listing and Host configuration stay local.
+from ``meta.json`` for a stored one. Host configuration stays local; listings
+add the target runtime's Sessions (``TargetRuntimeHost.list_sessions``).
 """
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Collection
+from dataclasses import replace
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Literal
 
 from mistralai_vibe_local_harness.session_protocol import (
+    SessionReadParams as HarnessSessionReadParams,
     SessionStartParams as HarnessSessionStartParams,
 )
 from mistralai_vibe_local_harness.vibe import HarnessReplayDivergenceError
@@ -20,6 +23,7 @@ from vibe.app_server._harness_errors import harness_call
 from vibe.app_server._runtime_host_port import (
     TARGET_JOURNAL,
     TARGET_RUNTIME_UNSUPPORTED,
+    ClosedContext,
     LocalOnlyOperation,
     OpenedSession,
     OpenRequest,
@@ -31,11 +35,7 @@ from vibe.core.session.session_loader import METADATA_FILENAME
 from vibe.utils.io import read_safe
 
 if TYPE_CHECKING:
-    from mistralai_vibe_local_harness.session_protocol import (
-        JsonValue,
-        SessionReadParams as HarnessSessionReadParams,
-        SessionSnapshot,
-    )
+    from mistralai_vibe_local_harness.session_protocol import JsonValue, SessionSnapshot
     from mistralai_vibe_local_harness.vibe import (
         HarnessSessionReadResult,
         UnifiedHarnessSessionBackend,
@@ -97,7 +97,9 @@ class LocalRuntimeHost:
                 hook_handlers=context.hooks.handlers,
                 plugin_lock=request.plugin_lock,
                 started_by_session_id=request.started_by_session_id,
-            )
+                session_id=request.session_id,
+            ),
+            model=_model_alias(request),
         )
         return self.opened(session, context, request.derivation)
 
@@ -108,8 +110,37 @@ class LocalRuntimeHost:
         connector inputs against the resume's capabilities, so it diverges
         unless the catalog is in place first.
         """
-        session, context = await harness_call(self._resume(session_id, request))
+        session, context = await harness_call(
+            self._resume(session_id, request), model=_model_alias(request)
+        )
         return self.opened(session, context, request.derivation)
+
+    async def fork(
+        self, source_id: str, request: OpenRequest, *, entry_id: str | None
+    ) -> tuple[OpenedSession, UnifiedRuntimeDerivation]:
+        context, derivation = request.context, request.derivation
+        result = await harness_call(
+            self.host.fork(
+                source_id,
+                entry_id=entry_id,
+                history_limit=request.history_limit,
+                session_config=derivation.session_config,
+                hook_bindings=context.hooks.bindings,
+                hook_handlers=context.hooks.handlers,
+            )
+        )
+        if (fork_local := result.session.adapter_config) is not None:
+            # The Harness folds unsaved live overrides into the target
+            # workspace configuration. Adopt that exact pair so later
+            # app-server derivations start from what the fork is running.
+            derivation = replace(
+                derivation,
+                core_config=result.session._fork_configuration_over(
+                    derivation.core_config
+                ),
+                adapter_config=fork_local,
+            )
+        return self.opened(result.session, context, derivation), derivation
 
     async def _resume(
         self, session_id: str, request: OpenRequest
@@ -145,11 +176,20 @@ class LocalRuntimeHost:
         # The Host checks at runtime that it opened this Session.
         await self.host.close_session(session)  # pyright: ignore[reportArgumentType]
 
-    async def rename(self, session_id: str, title: str) -> SessionSnapshot:
+    async def rename(
+        self, session_id: str, title: str, *, closed_context: ClosedContext
+    ) -> SessionSnapshot:
+        del closed_context
         return await harness_call(self.host.rename(session_id, title))
 
     async def write_title(self, session_id: str, title: str) -> None:
         await harness_call(self.host.rename(session_id, title, source="auto"))
+
+    async def archive(
+        self, session_id: str, archived: bool, *, closed_context: ClosedContext
+    ) -> None:
+        del closed_context
+        # ``meta.json`` is a local Session's only record of an archive.
 
     async def delete(
         self, session_id: str, *, owner: object | None = None
@@ -183,6 +223,17 @@ class LocalRuntimeHost:
             )
         )
 
+    async def started_by_session_id(self, session_id: str) -> str | None:
+        try:
+            read = await self.read_closed(
+                HarnessSessionReadParams(session_id=session_id, history_limit=0)
+            )
+        except SessionBackendError as exc:
+            if exc.code is not ProtocolErrorCode.NOT_FOUND:
+                raise
+            return None
+        return read.started_by_session_id
+
     async def session_cwd(self, session_id: str) -> str | None:
         return await harness_call(self.host.session_cwd(session_id))
 
@@ -192,13 +243,57 @@ class LocalRuntimeHost:
     async def session_pins(self, session_id: str) -> dict[SessionPin, str | None]:
         return await harness_call(self.host.session_pins(session_id))
 
+    async def check_summarizable(
+        self,
+        session_id: str,
+        entry_id: str,
+        *,
+        scope: Any,
+        running_processes: Literal["refuse", "stop"] = "refuse",
+    ) -> Any:
+        return await self.host.check_summarizable(
+            session_id, entry_id, scope=scope, running_processes=running_processes
+        )
+
+    async def summarize(
+        self,
+        session_id: str,
+        entry_id: str,
+        *,
+        scope: Any,
+        summary: str,
+        message: str,
+        expected_last_entry_id: str | None,
+        running_processes: Literal["refuse", "stop"] = "refuse",
+    ) -> Any:
+        return await self.host.summarize(
+            session_id,
+            entry_id,
+            scope=scope,
+            summary=summary,
+            message=message,
+            expected_last_entry_id=expected_last_entry_id,
+            running_processes=running_processes,
+        )
+
+    def turn_limit(self, session_id: str) -> int | None:
+        # The Session's context derives it from the options it was opened with.
+        del session_id
+        return None
+
+    def set_turn_limit(self, session_id: str, turn_limit: int | None) -> None:
+        del session_id, turn_limit
+
+    async def rewrite_session_plugins(self, session_id: str, requested: Any) -> Any:
+        return await self.host.rewrite_session_plugins(session_id, requested)
+
     def opened(
         self,
         session: UnifiedHarnessSessionBackend,
         context: UnifiedSessionContext,
         derivation: UnifiedRuntimeDerivation,
     ) -> OpenedSession:
-        """Wrap a Session opened outside ``start``/``reopen`` (fork, rewind, clear)."""
+        """Wrap a Session a rewind or a clear opened."""
         return OpenedSession(
             host=self,
             session=session,
@@ -244,3 +339,7 @@ async def stored_runtime_type(folder: Path) -> RuntimeType:
 
 
 __all__ = ["LocalRuntimeHost", "stored_metadata", "stored_runtime_type"]
+
+
+def _model_alias(request: OpenRequest) -> str:
+    return request.derivation.runtime.config.active_model.alias

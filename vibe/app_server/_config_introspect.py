@@ -15,12 +15,18 @@ from vibe.app_server.protocol import (
     ConfigFieldWire,
     ConfigLayerValueWire,
     ConfigShadowedWrite,
+    PrAutomationDefaultsView,
+    PrAutomationSettingView,
     TelemetrySettingView,
 )
 from vibe.core.config._catalog_filter import CATALOG_FILTER_KEY, with_remote_models
+from vibe.core.config._external_monitoring import ExternalMonitoringPolicyLayer
+from vibe.core.config._shared_app_server import (
+    without_shared_app_server_outside_user_config,
+)
 from vibe.core.config._telemetry_off_only import without_telemetry_opt_ins
 from vibe.core.config.layer import ConfigLayer, ConfigLayerError, RawConfig
-from vibe.core.config.layers.admin import AdminConfigLayer
+from vibe.core.config.layers.admin import ENFORCED_LAYERS
 from vibe.core.config.layers.environment import EnvironmentLayer
 from vibe.core.config.orchestrator import ConfigOrchestrator
 from vibe.core.config.patch import (
@@ -70,7 +76,6 @@ POPULAR_SETTINGS: frozenset[str] = frozenset({
     "autocopy_to_clipboard",
     "ask_confirmation_on_exit",
     "enable_notifications",
-    "enable_auto_update",
     "voice_mode_enabled",
     "enable_telemetry",
 })
@@ -95,7 +100,11 @@ def locking_layers(
     return frozenset(name for name in above if name in _UNWRITABLE_LAYERS)
 
 
-_UNWRITABLE_LAYERS = frozenset({EnvironmentLayer.NAME, AdminConfigLayer.NAME})
+_UNWRITABLE_LAYERS = frozenset({
+    EnvironmentLayer.NAME,
+    *ENFORCED_LAYERS,
+    ExternalMonitoringPolicyLayer.NAME,
+})
 
 
 def field_origin(config: VibeConfigSchema, name: str) -> str:
@@ -112,6 +121,32 @@ def telemetry_setting_view(
         enabled=config.enable_telemetry,
         origin=origin,
         locked=origin in locking_layers(orchestrator),
+    )
+
+
+PR_AUTO_FIX_DEFAULT_FIELD = "pr_auto_fix_new_prs"
+PR_AUTO_MERGE_DEFAULT_FIELD = "pr_auto_merge_new_prs"
+PR_ARCHIVE_DEFAULT_FIELD = "pr_archive_on_merge_new_prs"
+
+
+def pr_automation_defaults_view(
+    orchestrator: ConfigOrchestrator[VibeConfigSchema],
+) -> PrAutomationDefaultsView:
+    config = orchestrator.config
+    locking = locking_layers(orchestrator)
+
+    def setting(name: str) -> PrAutomationSettingView:
+        origin = field_origin(config, name)
+        return PrAutomationSettingView(
+            enabled=getattr(config, name), origin=origin, locked=origin in locking
+        )
+
+    return PrAutomationDefaultsView(
+        available=config.enable_pr_monitoring
+        and config.experimental_enable_pr_auto_fix,
+        auto_fix=setting(PR_AUTO_FIX_DEFAULT_FIELD),
+        auto_merge=setting(PR_AUTO_MERGE_DEFAULT_FIELD),
+        archive_on_merge=setting(PR_ARCHIVE_DEFAULT_FIELD),
     )
 
 
@@ -190,8 +225,11 @@ async def collect_layer_values(
             continue
     values: dict[str, list[ConfigLayerValueWire]] = {}
     # The models as the merge sees them, without a project config's or agent
-    # profile's telemetry opt-in, which the merge drops too.
-    shown = with_remote_models(without_telemetry_opt_ins(loaded))
+    # profile's telemetry opt-in, nor a shared app server value from a layer
+    # other than the user's or the organization's, which the merge drops too.
+    shown = with_remote_models(
+        without_shared_app_server_outside_user_config(without_telemetry_opt_ins(loaded))
+    )
     for layer_name, data in reversed(shown):
         for name, value in data.items():
             # The default layer materializes an unset threshold; it means "no

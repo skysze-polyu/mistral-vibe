@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, TextIO
 
 import httpx2
 
+from vibe import __version__
 from vibe.core.tools.base import BaseTool, BaseToolConfig, BaseToolState
 from vibe.core.tools.mcp.authorization import (
     MCPAuthorizationRequired,
@@ -17,20 +18,38 @@ from vibe.core.tools.mcp.authorization import (
 )
 from vibe.core.tools.remote import MCPTool, MCPToolResult, RemoteTool, _OpenArgs
 from vibe.observability.logging import logger
-from vibe.utils.http import VibeAsyncHTTPClient, build_ssl_context, mcp_user_agent
+from vibe.utils.http import (
+    MCP_CLIENT_NAME,
+    VibeAsyncHTTPClient,
+    build_ssl_context,
+    mcp_user_agent,
+)
 from vibe.utils.io import decode_console_safe
 
 # The MCP SDK is imported where used: its package import loads ~230 modules.
 if TYPE_CHECKING:
     from mcp import ClientSession
     from mcp.client.stdio import StdioServerParameters
-    from mcp.types import Tool
+    from mcp.types import Implementation, Tool
+    from mistralai_vibe_local_harness.vibe import MCPClientInfo
 
 
 # Mirrors MCP's default Streamable HTTP timeout values while avoiding an import from
 # mcp.shared._httpx_utils, which is an internal module.
 _MCP_DEFAULT_TIMEOUT = 30.0
 _MCP_DEFAULT_SSE_READ_TIMEOUT = 300.0
+
+
+def _vibe_client_info(client_info: MCPClientInfo | None) -> Implementation:
+    """The ``clientInfo`` of the MCP handshake, so a server can tell Vibe is the caller.
+
+    Without it, the MCP SDK names itself ("mcp" 0.1.0).
+    """
+    from mcp.types import Implementation
+
+    if client_info is not None:
+        return Implementation(name=client_info.name, version=client_info.version)
+    return Implementation(name=MCP_CLIENT_NAME, version=__version__)
 
 
 def _stderr_logger_thread(read_fd: int) -> None:
@@ -123,6 +142,7 @@ async def list_tools_http(
     auth: httpx2.Auth | None = None,
     startup_timeout_sec: float | None = None,
     user_agent: str | None = None,
+    client_info: MCPClientInfo | None = None,
 ) -> list[RemoteTool]:
     from mcp import ClientSession
     from mcp.client.streamable_http import streamable_http_client
@@ -131,12 +151,15 @@ async def list_tools_http(
     async with create_vibe_mcp_http_client(
         headers, auth=auth, user_agent=user_agent
     ) as http_client:
-        async with streamable_http_client(url, http_client=http_client) as (
-            read,
-            write,
-        ):
+        # MCP 2 caps one server-sent event at 1 MiB; a large tool list can come as one.
+        async with streamable_http_client(
+            url, http_client=http_client, max_sse_event_size=None
+        ) as (read, write):
             async with ClientSession(
-                read, write, read_timeout_seconds=timeout
+                read,
+                write,
+                read_timeout_seconds=timeout,
+                client_info=_vibe_client_info(client_info),
             ) as session:
                 await session.initialize()
                 tools_resp = await session.list_tools()
@@ -224,6 +247,7 @@ async def enter_stdio_session(
     params: StdioServerParameters,
     *,
     init_timeout: float | None,
+    client_info: MCPClientInfo | None = None,
 ) -> ClientSession:
     """Enter the stderr-capture, stdio_client, and ClientSession contexts on *stack*.
 
@@ -236,7 +260,12 @@ async def enter_stdio_session(
     errlog = await stack.enter_async_context(_mcp_stderr_capture())
     read, write = await stack.enter_async_context(stdio_client(params, errlog=errlog))
     session = await stack.enter_async_context(
-        ClientSession(read, write, read_timeout_seconds=init_timeout)
+        ClientSession(
+            read,
+            write,
+            read_timeout_seconds=init_timeout,
+            client_info=_vibe_client_info(client_info),
+        )
     )
     await session.initialize()
     return session
@@ -248,11 +277,14 @@ async def list_tools_stdio(
     env: dict[str, str] | None = None,
     cwd: str | None = None,
     startup_timeout_sec: float | None = None,
+    client_info: MCPClientInfo | None = None,
 ) -> list[RemoteTool]:
     params = build_stdio_params(command, env=env, cwd=cwd)
     timeout = startup_timeout_sec or None
     async with contextlib.AsyncExitStack() as stack:
-        session = await enter_stdio_session(stack, params, init_timeout=timeout)
+        session = await enter_stdio_session(
+            stack, params, init_timeout=timeout, client_info=client_info
+        )
         tools_resp = await session.list_tools()
         return _remote_tools(tools_resp.tools)
 

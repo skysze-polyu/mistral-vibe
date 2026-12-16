@@ -1,4 +1,4 @@
-"""When the terminal is too narrow, a working tip is omitted instead of being clipped."""
+"""A working tip that cannot fit at the deadline does not appear on a later resize."""
 
 from __future__ import annotations
 
@@ -13,10 +13,11 @@ screen_contains = ("Generating…",)
 screen_excludes = ("Tip:",)
 
 timeline: Timeline = [
+    resize(10, 60),
     "hi\r",
     turn_started(),
     user_msg("hi"),
     {"release": 3},
     advance(30000),
-    resize(24, 28),
+    resize(24, 80),
 ]

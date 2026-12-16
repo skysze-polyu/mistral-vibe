@@ -20,6 +20,7 @@ from vibe.core.config.layers.agent_profile import (
     AgentProfileLayer,
 )
 from vibe.core.config.layers.discovered import DiscoveredConfigLayer
+from vibe.core.config.layers.managed import LocalManagedConfigLayer
 from vibe.core.config.patch import AddOperationPatch
 from vibe.core.tools.base import ToolPermission
 from vibe.core.tools.manager import ToolManager, discover_tool_defaults
@@ -141,7 +142,7 @@ alias = "custom"
     orchestrator = await build_default_orchestrator()
 
     assert orchestrator.config.active_model == "custom"
-    assert set(orchestrator.config.models) >= {"custom", "mistral-medium-3.5"}
+    assert set(orchestrator.config.models) >= {"custom", "mistral-large-4-0"}
 
 
 @pytest.mark.asyncio
@@ -164,25 +165,25 @@ provider = "custom-provider"
 alias = "custom"
 
 [[models]]
-alias = "mistral-medium-3.5"
-thinking = "off"
+alias = "mistral-large-4-0"
+thinking = "low"
 """,
         encoding="utf-8",
     )
 
     orchestrator = await build_default_orchestrator()
 
-    overridden = orchestrator.config.models["mistral-medium-3.5"]
+    overridden = orchestrator.config.models["mistral-large-4-0"]
     # thinking is overridden away from the default ("high") by the TOML.
-    assert overridden.thinking == "off"
+    assert overridden.thinking == "low"
     # name/provider are absent from the TOML; the default layer supplies them.
-    assert overridden.name == "mistral-vibe-cli-latest"
+    assert overridden.name == "mistral-large-4-0"
     assert overridden.provider == "mistral"
 
     with config_path.open("rb") as file:
         persisted = tomllib.load(file)
-    entry = next(m for m in persisted["models"] if m["alias"] == "mistral-medium-3.5")
-    assert entry == {"alias": "mistral-medium-3.5", "thinking": "off"}
+    entry = next(m for m in persisted["models"] if m["alias"] == "mistral-large-4-0")
+    assert entry == {"alias": "mistral-large-4-0", "thinking": "low"}
 
 
 @pytest.mark.asyncio
@@ -331,18 +332,18 @@ async def test_config_orchestrator_can_patch_default_model_thinking(
     config_path = config_dir / "config.toml"
 
     orchestrator = await build_default_orchestrator()
-    result = await orchestrator.set_field("/models/mistral-medium-3.5/thinking", "off")
+    result = await orchestrator.set_field("/models/mistral-large-4-0/thinking", "low")
 
     assert result == []
-    assert orchestrator.config.models["mistral-medium-3.5"].thinking == "off"
+    assert orchestrator.config.models["mistral-large-4-0"].thinking == "low"
     with config_path.open("rb") as file:
         persisted = tomllib.load(file)
     entry = next(
-        model for model in persisted["models"] if model["alias"] == "mistral-medium-3.5"
+        model for model in persisted["models"] if model["alias"] == "mistral-large-4-0"
     )
-    assert entry == {"alias": "mistral-medium-3.5", "thinking": "off"}
+    assert entry == {"alias": "mistral-large-4-0", "thinking": "low"}
     await orchestrator.reload()
-    assert orchestrator.config.models["mistral-medium-3.5"].thinking == "off"
+    assert orchestrator.config.models["mistral-large-4-0"].thinking == "low"
 
 
 @pytest.mark.skip(
@@ -450,7 +451,12 @@ async def test_the_policy_layer_sits_between_the_agents_and_the_orgs() -> None:
     AgentManager(orchestrator)
 
     names = [layer.name for layer in orchestrator.layers]
-    assert names[-3:] == [AgentProfileLayer.NAME, APPROVAL_POLICY_LAYER, "admin"]
+    assert names[-4:] == [
+        AgentProfileLayer.NAME,
+        APPROVAL_POLICY_LAYER,
+        LocalManagedConfigLayer.NAME,
+        "admin",
+    ]
 
 
 @pytest.mark.asyncio

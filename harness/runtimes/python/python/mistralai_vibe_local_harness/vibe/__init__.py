@@ -71,6 +71,7 @@ from mistralai_vibe_local_harness.vibe._errors import (
     HarnessSessionBusyError,
     HarnessSessionDeleteError,
     HarnessSessionError,
+    HarnessSessionExistsError,
     HarnessSessionNotFoundError,
     HarnessStaleTurnError,
     HarnessTurnConflictError,
@@ -136,6 +137,7 @@ from mistralai_vibe_local_harness.vibe._mcp_models import (
     MCPAuthorizationRef,
     MCPAuthorizationRequired,
     MCPAuthorizationSnapshot,
+    MCPClientInfo,
     MCPDescriptorCachePolicy,
     MCPHTTPTransportPolicy,
     MCPRouteSnapshot,
@@ -213,6 +215,12 @@ from mistralai_vibe_local_harness.vibe._ssl import ClientCertificate
 from mistralai_vibe_local_harness.vibe._storage import (
     HistoryLoadPolicy,
     store_read_caller,
+)
+from mistralai_vibe_local_harness.vibe._summary_checkpoint import (
+    SummaryCheck,
+    SummaryCheckpointDetails,
+    SummaryScope,
+    summary_checkpoint_details,
 )
 from mistralai_vibe_local_harness.vibe._system_instructions import (
     build_vibe_code_system_instructions,
@@ -292,6 +300,7 @@ __all__ = [
     "HarnessSessionDeleteError",
     "HarnessSessionDeleteResult",
     "HarnessSessionError",
+    "HarnessSessionExistsError",
     "HarnessSessionForkResult",
     "HarnessSessionListItem",
     "HarnessSessionListResult",
@@ -327,6 +336,7 @@ __all__ = [
     "MCPAuthorizationRef",
     "MCPAuthorizationRequired",
     "MCPAuthorizationSnapshot",
+    "MCPClientInfo",
     "MCPDescriptorCachePolicy",
     "MCPDiscoveryFlights",
     "MCPHTTPTransportPolicy",
@@ -381,6 +391,9 @@ __all__ = [
     "SessionWorkspace",
     "SharedCompletionBudget",
     "StaticProviderCredentials",
+    "SummaryCheck",
+    "SummaryCheckpointDetails",
+    "SummaryScope",
     "ToolApprovalMode",
     "ToolPolicy",
     "ToolPolicyAllow",
@@ -421,6 +434,7 @@ __all__ = [
     "sandbox_path",
     "sent_reasoning",
     "store_read_caller",
+    "summary_checkpoint_details",
     "tool_catalog_for_config",
     "with_shell_guidance",
     "writes_protected_file",

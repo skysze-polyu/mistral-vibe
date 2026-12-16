@@ -15,8 +15,6 @@ import threading
 import time
 from typing import Literal
 
-import httpx2
-
 from vibe.core.platform_auth import (
     AuthTelemetry,
     PlatformCredentialIdentity,
@@ -26,7 +24,7 @@ from vibe.core.platform_auth import (
     PlatformCredentialTarget,
     TelemetryAuthMechanismSource,
 )
-from vibe.setup.auth._oidc_config import OidcConfig, OidcError
+from vibe.setup.auth._oidc_config import OidcConfig, OidcError, normalized_origin
 from vibe.setup.auth._oidc_credentials import (
     OidcCredentialStore,
     OidcStorageError,
@@ -228,16 +226,18 @@ class CliOidcPlatformCredentialProvider:
         ``_recover_unauthorized``.
 
         Re-reads the stored bundle: if a *different* session is now stored (the
-        user switched account or signed in again while discovery was in flight),
-        return ``None`` so callers see ``transient`` and retry with the new
-        session instead of reporting "Your Mistral sign-in has expired" right
-        after a successful sign-in. If the slot is empty or still holds the
-        same session (e.g. ``OidcService.clear()`` bumped the generation before
-        ``take()`` deleted the keyring entry), return
-        ``reauthentication_required``.
+        user switched account or signed in again while discovery was in flight)
+        or the same session switched its persisted tenant, return ``None`` so
+        callers see ``transient`` and retry with the new session/tenant instead
+        of reporting "Your Mistral sign-in has expired". If the slot is empty
+        or still holds the exact same session and tenant (e.g.
+        ``OidcService.clear()`` bumped the generation before ``take()`` deleted
+        the keyring entry), return ``reauthentication_required``.
         """
         current = await asyncio.to_thread(self._stored_tokens)
-        if current is not None and not current.same_session(expected):
+        if current is not None and (
+            not current.same_session(expected) or current.tenant != expected.tenant
+        ):
             return None
         return PlatformCredentialRequired(reason="reauthentication_required")
 
@@ -274,9 +274,14 @@ class CliOidcPlatformCredentialProvider:
         # Benign same-session refreshes do not bump ``oidc_session_generation``.
         if oidc_session_generation() != generation:
             return await self._generation_changed(stored)
-        if discovered and self._save_tenant is not None:
+        if (
+            discovered
+            and not selection.organization_id
+            and not selection.workspace_id
+            and self._save_tenant is not None
+        ):
             persisted = StoredOidcTenant(
-                selection=selection.workspace_id,
+                selection="",
                 organization_id=tenant.organization_id,
                 workspace_id=tenant.workspace_id or "",
             )
@@ -495,11 +500,26 @@ class CliOidcPlatformCredentialProvider:
             and self._clock() < self._refreshed[1] + _JUST_REFRESHED_S
         )
 
+    def read_stored_tokens(self) -> OidcTokens | None:
+        """Read the stored OIDC session, propagating storage/config errors."""
+        return self._stored_tokens()
+
     def has_credential(self) -> bool:
         try:
-            return self._stored_tokens() is not None
+            return self.read_stored_tokens() is not None
         except (OidcError, OidcStorageError):
             return False
+
+    def credential_presence(self) -> bool | None:
+        # One read: a second could see a keyring that answered in between.
+        # A session stored for other OIDC settings is no sign-in for these:
+        # ``False``. Settings that cannot be read (a typo in one shell's
+        # ``VIBE_CLI_OIDC_*``) and a session not read yet on the loop
+        # (``OidcSessionUnreadError``) or unreadable cannot tell: ``None``.
+        try:
+            return self.read_stored_tokens() is not None
+        except (OidcError, OidcStorageError):
+            return None
 
     def auth_telemetry(self) -> AuthTelemetry:
         return AuthTelemetry(
@@ -571,18 +591,18 @@ def _is_transient_oidc_failure(exc: OidcError) -> bool:
 
 
 def destination_allowed(config: OidcConfig, url: str) -> bool:
-    """Whether ``url`` is the audience or a registered first-party web origin."""
-    destination = httpx2.URL(url)
-    scheme = {"wss": "https", "ws": "http"}.get(destination.scheme, destination.scheme)
+    """Whether ``url`` is the audience, a registered regional API origin, or a
+    registered first-party web origin.
+    """
+    destination = normalized_origin(url, bare_origin=False, allow_websocket=True)
+    if destination is None:
+        return False
     allowed = {
-        _origin(httpx2.URL(origin)) for origin in (config.audience, *config.web_origins)
+        origin
+        for raw in (config.audience, *config.regional_api_origins, *config.web_origins)
+        if (origin := normalized_origin(raw, bare_origin=False)) is not None
     }
-    return _origin(destination.copy_with(scheme=scheme)) in allowed
-
-
-def _origin(url: httpx2.URL) -> tuple[str, str | None, int | None]:
-    default_port = {"http": 80, "https": 443}.get(url.scheme)
-    return url.scheme, url.host, url.port if url.port is not None else default_port
+    return destination in allowed
 
 
 def _user(tokens: OidcTokens) -> str:

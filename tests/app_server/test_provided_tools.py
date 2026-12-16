@@ -38,6 +38,7 @@ from mistralai_vibe_local_harness.vibe._smart_approve import (
     RiskClassificationRequest,
     RiskClassificationResult,
 )
+from tests.app_server._hop_time import FakeHopTime
 from tests.conftest import build_test_vibe_config
 from tests.stubs.fake_config_orchestrator import FakeConfigOrchestrator
 from vibe.app_server._cron import (
@@ -49,6 +50,31 @@ from vibe.app_server._cron import (
     cron_operation,
 )
 from vibe.app_server._loop_schedule import ScheduledLoopSchedule
+from vibe.app_server._pr_archive_on_merge import (
+    SET_PR_ARCHIVE_ON_MERGE_TOOL_NAME,
+    SetPrArchiveOnMergeArgs,
+    SetPrArchiveOnMergeResult,
+)
+from vibe.app_server._pr_attach import (
+    ATTACH_PULL_REQUEST_TOOL_NAME,
+    DETACH_PULL_REQUEST_TOOL_NAME,
+    AttachPullRequestArgs,
+    AttachPullRequestResult,
+    DetachPullRequestArgs,
+    DetachPullRequestResult,
+    pull_request_list_tools_offered,
+)
+from vibe.app_server._pr_auto_fix import (
+    SET_PR_AUTO_FIX_TOOL_NAME,
+    PullRequestToolError,
+    SetPrAutoFixArgs,
+    SetPrAutoFixResult,
+)
+from vibe.app_server._pr_auto_merge import (
+    SET_PR_AUTO_MERGE_TOOL_NAME,
+    SetPrAutoMergeArgs,
+    SetPrAutoMergeResult,
+)
 from vibe.app_server._provided_tool_executor import provided_tool_executor_factory
 from vibe.app_server._provided_tools import (
     TODO_TOOL_NAME,
@@ -61,6 +87,7 @@ from vibe.app_server._provided_tools import (
 )
 from vibe.app_server._session_hosts import NO_SESSION_HOSTS
 from vibe.app_server._session_spawn import (
+    HOP_PACE_SECONDS,
     MAX_SESSION_HOPS,
     MAX_TURN_STARTED_SESSIONS,
     START_SESSION_TOOL_NAME,
@@ -190,7 +217,7 @@ def test_the_vibe_group_declares_todo_when_the_legacy_tool_is_available() -> Non
     todo = groups[0].tools[0]
     assert todo.exposure == "direct_and_programmatic"
     assert "tools.vibe.todo" in todo.description
-    assert "after each step" in todo.description
+    assert "keep exactly one item in_progress" in todo.description
     # The Literal reaches the model as an enum, which is the point of tightening it.
     assert _schema_property(todo.input_schema, "action")["enum"] == ["read", "write"]
 
@@ -406,6 +433,256 @@ def test_the_scratchpad_obeys_the_tool_filters() -> None:
     ]
 
 
+def test_pull_request_tools_are_offered_only_where_they_can_run() -> None:
+    def names(**options: Any) -> list[str]:
+        return [tool.name for tool in vibe_tool_groups(set(), **options)[0].tools]
+
+    pull_request_tools = [
+        SET_PR_AUTO_FIX_TOOL_NAME,
+        SET_PR_ARCHIVE_ON_MERGE_TOOL_NAME,
+        SET_PR_AUTO_MERGE_TOOL_NAME,
+    ]
+
+    assert set(pull_request_tools) <= set(names(pull_request_tools=True))
+    assert not set(pull_request_tools) & set(names(pull_request_tools=False))
+    assert [
+        name
+        for name in names(
+            pull_request_tools=True, disabled_tools=[SET_PR_AUTO_FIX_TOOL_NAME]
+        )
+        if name in pull_request_tools
+    ] == [SET_PR_ARCHIVE_ON_MERGE_TOOL_NAME, SET_PR_AUTO_MERGE_TOOL_NAME]
+
+
+def test_the_pull_request_list_tools_are_offered_on_their_own() -> None:
+    def names(**options: Any) -> list[str]:
+        return [tool.name for tool in vibe_tool_groups(set(), **options)[0].tools]
+
+    list_tools = [ATTACH_PULL_REQUEST_TOOL_NAME, DETACH_PULL_REQUEST_TOOL_NAME]
+
+    assert [n for n in names(pull_request_list_tools=True) if n in list_tools] == (
+        list_tools
+    )
+    assert not set(list_tools) & set(names(pull_request_tools=True))
+    assert [
+        n
+        for n in names(
+            pull_request_list_tools=True, disabled_tools=[DETACH_PULL_REQUEST_TOOL_NAME]
+        )
+        if n in list_tools
+    ] == [ATTACH_PULL_REQUEST_TOOL_NAME]
+
+
+@pytest.mark.parametrize(
+    ("monitoring", "sandboxed", "offered"),
+    [(True, False, True), (False, False, False), (True, True, False)],
+)
+def test_the_pull_request_list_tools_need_monitoring_and_no_sandbox(
+    monitoring: bool, sandboxed: bool, offered: bool
+) -> None:
+    config = build_test_vibe_config(enable_pr_monitoring=monitoring)
+
+    assert pull_request_list_tools_offered(config, sandboxed=sandboxed) is offered
+
+
+@pytest.mark.asyncio
+async def test_attaching_a_pull_request_runs_in_the_calling_session(
+    tmp_path: Path,
+) -> None:
+    calls: list[tuple[str, str]] = []
+
+    async def attach(
+        session_id: str, args: AttachPullRequestArgs
+    ) -> AttachPullRequestResult:
+        calls.append((session_id, args.pull_request))
+        return AttachPullRequestResult(
+            pull_request="github.com/o/r/pull/1",
+            url="https://github.com/o/r/pull/1",
+            attached=True,
+            message="added",
+        )
+
+    async def detach(
+        session_id: str, args: DetachPullRequestArgs
+    ) -> DetachPullRequestResult:
+        calls.append((session_id, args.pull_request))
+        raise PullRequestToolError("This session does not show 2")
+
+    execute = provided_tool_executor_factory(
+        VibeProvidedTools().runner_factory(
+            tmp_path,
+            max_todos=lambda: 10,
+            session_hosts=NO_SESSION_HOSTS,
+            attach_pull_request=attach,
+            detach_pull_request=detach,
+        )
+    )("child-1")
+
+    attached = await execute(
+        _call("a1", tool_name=ATTACH_PULL_REQUEST_TOOL_NAME, pull_request="1")
+    )
+    refused = await execute(
+        _call("a2", tool_name=DETACH_PULL_REQUEST_TOOL_NAME, pull_request="2")
+    )
+
+    assert calls == [("child-1", "1"), ("child-1", "2")]
+    assert isinstance(attached, RustToolSucceededEvent)
+    assert isinstance(attached.result.structured_content, dict)
+    assert attached.result.structured_content["attached"] is True
+    assert isinstance(refused, RustToolFailedEvent)
+    assert "does not show" in refused.result.error.message
+
+
+@pytest.mark.asyncio
+async def test_pr_auto_fix_runs_in_the_calling_session(tmp_path: Path) -> None:
+    calls: list[tuple[str, SetPrAutoFixArgs]] = []
+
+    async def set_auto_fix(
+        session_id: str, args: SetPrAutoFixArgs
+    ) -> SetPrAutoFixResult:
+        calls.append((session_id, args))
+        if args.pull_request == "2":
+            raise PullRequestToolError("Only github.com pull requests are supported")
+        return SetPrAutoFixResult(
+            pull_request="github.com/o/r/pull/1",
+            url="https://github.com/o/r/pull/1",
+            enabled=True,
+            state="active",
+            pause_reason=None,
+            attached=True,
+            message="Auto-fix is on",
+        )
+
+    execute = provided_tool_executor_factory(
+        VibeProvidedTools().runner_factory(
+            tmp_path,
+            max_todos=lambda: 10,
+            session_hosts=NO_SESSION_HOSTS,
+            set_pr_auto_fix=set_auto_fix,
+        )
+    )("session-1")
+
+    turned_on = await execute(
+        _call("a1", tool_name=SET_PR_AUTO_FIX_TOOL_NAME, pull_request="1")
+    )
+    refused = await execute(
+        _call("a2", tool_name=SET_PR_AUTO_FIX_TOOL_NAME, pull_request="2")
+    )
+
+    assert [(session_id, args.pull_request) for session_id, args in calls] == [
+        ("session-1", "1"),
+        ("session-1", "2"),
+    ]
+    assert isinstance(turned_on, RustToolSucceededEvent)
+    assert isinstance(turned_on.result.structured_content, dict)
+    assert turned_on.result.structured_content["enabled"] is True
+    assert isinstance(refused, RustToolFailedEvent)
+    assert "github.com" in refused.result.error.message
+
+
+@pytest.mark.asyncio
+async def test_pr_auto_merge_runs_in_the_calling_session(tmp_path: Path) -> None:
+    calls: list[tuple[str, SetPrAutoMergeArgs]] = []
+
+    async def set_auto_merge(
+        session_id: str, args: SetPrAutoMergeArgs
+    ) -> SetPrAutoMergeResult:
+        calls.append((session_id, args))
+        if args.enabled:
+            raise PullRequestToolError("Auto-merge is not allowed for this repository")
+        return SetPrAutoMergeResult(
+            pull_request="github.com/o/r/pull/1",
+            url="https://github.com/o/r/pull/1",
+            enabled=False,
+            attached=False,
+            message="Auto-merge is off",
+        )
+
+    execute = provided_tool_executor_factory(
+        VibeProvidedTools().runner_factory(
+            tmp_path,
+            max_todos=lambda: 10,
+            session_hosts=NO_SESSION_HOSTS,
+            set_pr_auto_merge=set_auto_merge,
+        )
+    )("session-1")
+
+    turned_off = await execute(
+        _call(
+            "a1", tool_name=SET_PR_AUTO_MERGE_TOOL_NAME, pull_request="1", enabled=False
+        )
+    )
+    refused = await execute(
+        _call("a2", tool_name=SET_PR_AUTO_MERGE_TOOL_NAME, pull_request="1")
+    )
+    unavailable = await execute(
+        _call("a3", tool_name=SET_PR_AUTO_FIX_TOOL_NAME, pull_request="1")
+    )
+
+    assert [(session_id, args.enabled) for session_id, args in calls] == [
+        ("session-1", False),
+        ("session-1", True),
+    ]
+    assert isinstance(turned_off, RustToolSucceededEvent)
+    assert isinstance(turned_off.result.structured_content, dict)
+    assert turned_off.result.structured_content["enabled"] is False
+    assert isinstance(refused, RustToolFailedEvent)
+    assert "not allowed" in refused.result.error.message
+    assert isinstance(unavailable, RustToolFailedEvent)
+    assert "not available" in unavailable.result.error.message
+
+
+@pytest.mark.asyncio
+async def test_pr_archive_on_merge_runs_in_the_calling_session(tmp_path: Path) -> None:
+    calls: list[tuple[str, SetPrArchiveOnMergeArgs]] = []
+
+    async def set_archive_on_merge(
+        session_id: str, args: SetPrArchiveOnMergeArgs
+    ) -> SetPrArchiveOnMergeResult:
+        calls.append((session_id, args))
+        if args.pull_request == "2":
+            raise PullRequestToolError(
+                "https://github.com/o/r/pull/2 is already merged"
+            )
+        return SetPrArchiveOnMergeResult(
+            pull_request="github.com/o/r/pull/1",
+            url="https://github.com/o/r/pull/1",
+            archive_on_merge=args.enabled,
+            attached=False,
+            message="",
+        )
+
+    execute = provided_tool_executor_factory(
+        VibeProvidedTools().runner_factory(
+            tmp_path,
+            max_todos=lambda: 10,
+            session_hosts=NO_SESSION_HOSTS,
+            set_pr_archive_on_merge=set_archive_on_merge,
+        )
+    )("session-1")
+
+    turned_off = await execute(
+        _call(
+            "a1",
+            tool_name=SET_PR_ARCHIVE_ON_MERGE_TOOL_NAME,
+            pull_request="1",
+            enabled=False,
+        )
+    )
+    refused = await execute(
+        _call("a2", tool_name=SET_PR_ARCHIVE_ON_MERGE_TOOL_NAME, pull_request="2")
+    )
+
+    assert [
+        (session_id, args.pull_request, args.enabled) for session_id, args in calls
+    ] == [("session-1", "1", False), ("session-1", "2", True)]
+    assert isinstance(turned_off, RustToolSucceededEvent)
+    assert isinstance(turned_off.result.structured_content, dict)
+    assert turned_off.result.structured_content["archive_on_merge"] is False
+    assert isinstance(refused, RustToolFailedEvent)
+    assert "already merged" in refused.result.error.message
+
+
 def test_the_group_disappears_when_all_tools_are_filtered_out() -> None:
     assert (
         vibe_tool_groups(set(), disabled_tools=[SCRATCHPAD_TOOL_NAME, CRON_TOOL_NAME])
@@ -431,12 +708,21 @@ def test_todo_is_routed_to_the_name_its_permission_is_configured_under() -> None
         f"{VIBE_TOOL_GROUP}.mark_sessions_seen": "mark_sessions_seen",
         f"{VIBE_TOOL_GROUP}.pin_sessions": "pin_sessions",
         f"{VIBE_TOOL_GROUP}.enter_worktree": "enter_worktree",
+        f"{VIBE_TOOL_GROUP}.compact_context": "compact_context",
         f"{VIBE_TOOL_GROUP}.list_projects": "list_projects",
         f"{VIBE_TOOL_GROUP}.move_to_project": "move_to_project",
+        f"{VIBE_TOOL_GROUP}.set_pr_auto_fix": "set_pr_auto_fix",
+        f"{VIBE_TOOL_GROUP}.set_pr_archive_on_merge": "set_pr_archive_on_merge",
+        f"{VIBE_TOOL_GROUP}.set_pr_auto_merge": "set_pr_auto_merge",
+        f"{VIBE_TOOL_GROUP}.attach_pull_request": "attach_pull_request",
+        f"{VIBE_TOOL_GROUP}.detach_pull_request": "detach_pull_request",
+        f"{VIBE_TOOL_GROUP}.web_fetch": "web_fetch",
+        f"{VIBE_TOOL_GROUP}.web_search": "web_search",
     }
     assert VIBE_PROVIDED_TOOL_MODES == {
         TODO_TOOL_NAME: "ask",
         CRON_TOOL_NAME: "ask",
+        "web_search": "ask",
         "list_sessions": "ask",
         "read_session": "ask",
         "rename_session": "ask",
@@ -450,8 +736,15 @@ def test_todo_is_routed_to_the_name_its_permission_is_configured_under() -> None
         "create_goal": "allow",
         "update_goal": "allow",
         "enter_worktree": "allow",
+        "compact_context": "allow",
         "list_projects": "ask",
         "move_to_project": "ask",
+        "set_pr_auto_fix": "ask",
+        "set_pr_archive_on_merge": "ask",
+        "set_pr_auto_merge": "ask",
+        "attach_pull_request": "ask",
+        "detach_pull_request": "ask",
+        "web_fetch": "ask",
     }
 
 
@@ -1828,7 +2121,9 @@ class _Turn:
         self.started_by = started_by
         self.starts = starts
 
-    def origin(self, hops: int) -> SessionSpawnOrigin:
+    def origin(
+        self, hops: int, pace_hops: Callable[[], Awaitable[None]] | None = None
+    ) -> SessionSpawnOrigin:
         parent = _parent_in_a_managed_worktree("session-1")
         return SessionSpawnOrigin(
             checkout=parent.checkout,
@@ -1837,6 +2132,7 @@ class _Turn:
             started_by=self.started_by,
             turn_starts=self.starts,
             count_turn_start=self.count,
+            pace_hops=pace_hops,
         )
 
     def count(self, delta: int = 1) -> None:
@@ -1844,10 +2140,16 @@ class _Turn:
 
 
 async def _start_from(
-    tmp_path: Path, spawner: _FakeSpawner, turn: _Turn, hops: int = 0
+    tmp_path: Path,
+    spawner: _FakeSpawner,
+    turn: _Turn,
+    hops: int = 0,
+    pace_hops: Callable[[], Awaitable[None]] | None = None,
 ) -> RustEvent:
     return await _executor(
-        tmp_path, session_spawner=spawner, session_origin=lambda _id: turn.origin(hops)
+        tmp_path,
+        session_spawner=spawner,
+        session_origin=lambda _id: turn.origin(hops, pace_hops),
     )(
         _start_session(
             "start", prompt="Fix it", placement="current_checkout", link="attached"
@@ -1952,20 +2254,59 @@ async def test_a_started_session_carries_one_hop_more_than_its_starter(
     tmp_path: Path,
 ) -> None:
     """*Prepare*: A session in a turn another session's message started, and
-    one at the hop limit.
+    one at the hop cap whose turn arrived 5 s ago.
     *Do*: Call start_session from each.
     *Assert*: The first hands the new session one hop more; the one at the
-    limit is refused, so starting sessions cannot extend a loop of messages.
+    cap waits out the rest of the pace and starts it with the cap, so a
+    chain of starts is paced, never refused and never past the cap.
     """
+    time = FakeHopTime()
+    pacer = time.pacer()
+    pacer.arrived(MAX_SESSION_HOPS)
+    time.now += 5
     spawner = _FakeSpawner()
 
     allowed = await _start_from(tmp_path, spawner, _Turn(), hops=2)
-    refused = await _start_from(tmp_path, spawner, _Turn(), hops=MAX_SESSION_HOPS)
+    paced = await _start_from(
+        tmp_path, spawner, _Turn(), hops=MAX_SESSION_HOPS, pace_hops=pacer.wait
+    )
 
     assert isinstance(allowed, RustToolSucceededEvent)
-    assert [request.hops for request in spawner.requests] == [3]
-    assert isinstance(refused, RustToolFailedEvent)
-    assert refused.result.error.details == {"reason": "session_hops"}
+    assert isinstance(paced, RustToolSucceededEvent)
+    assert [request.hops for request in spawner.requests] == [3, MAX_SESSION_HOPS]
+    assert time.sleeps == [HOP_PACE_SECONDS - 5]
+
+
+@pytest.mark.asyncio
+async def test_starts_made_at_the_hop_cap_share_one_wait_and_respect_the_turn_cap(
+    tmp_path: Path,
+) -> None:
+    """One slot short of the turn cap, three starts at the hop cap wait for the
+    pace together; the turn cap is decided after the wait.
+    """
+    time = FakeHopTime()
+    turn = _Turn(starts=MAX_TURN_STARTED_SESSIONS - 1)
+    pacer = time.pacer()
+    pacer.arrived(MAX_SESSION_HOPS)
+    started = time.now
+    spawner = _FakeSpawner()
+
+    results = await asyncio.gather(
+        *(
+            _start_from(
+                tmp_path, spawner, turn, hops=MAX_SESSION_HOPS, pace_hops=pacer.wait
+            )
+            for _ in range(3)
+        )
+    )
+
+    refused = [r for r in results if isinstance(r, RustToolFailedEvent)]
+    assert len(spawner.requests) == 1 and len(refused) == 2
+    assert [r.result.error.details for r in refused] == [
+        {"reason": "started_sessions"}
+    ] * 2
+    assert time.now - started == HOP_PACE_SECONDS
+    assert turn.starts == MAX_TURN_STARTED_SESSIONS
 
 
 @pytest.mark.asyncio

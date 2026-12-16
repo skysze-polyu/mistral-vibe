@@ -45,6 +45,8 @@ _DRAG_END = f"\x1b[<32;48;{_ROW}M"
 _RELEASE = f"\x1b[<0;48;{_ROW}m"
 _SELECT = _PRESS + _DRAG_MID + _DRAG_END + _RELEASE
 
+screen_contains = ("Copied",)
+
 timeline: Timeline = [
     "tell me a story\r",
     turn_started(),

@@ -7,11 +7,13 @@ import stat
 import threading
 import time
 import tomllib
+from typing import Any
 from unittest.mock import patch
 
 import pytest
 import tomli_w
 
+from vibe.core import trusted_folders as trusted_folders_module
 from vibe.core.paths import AGENTS_MD_FILENAME, SCRATCH_DIR, TRUSTED_FOLDERS_FILE
 from vibe.core.trusted_folders import (
     TrustedFoldersManager,
@@ -347,7 +349,7 @@ class TestTrustedFoldersManager:
         assert TRUSTED_FOLDERS_FILE.path.is_symlink()
         assert str(tmp_path.resolve()) in target.read_text(encoding="utf-8")
 
-    def test_read_file_shares_nothing_with_existing_managers(
+    def test_read_file_edits_reach_running_managers_through_the_file(
         self, tmp_path: Path
     ) -> None:
         session = TrustedFoldersManager().for_session()
@@ -357,8 +359,338 @@ class TestTrustedFoldersManager:
         edited.add_untrusted(tmp_path / "b")
 
         assert edited.is_trusted(tmp_path / "a") is True
-        assert session.is_trusted(tmp_path / "a") is None
-        assert session.is_trusted(tmp_path / "b") is None
+        assert session.is_trusted(tmp_path / "a") is True
+        assert session.is_trusted(tmp_path / "b") is False
+
+    def test_a_revocation_written_by_another_process_reaches_a_running_session(
+        self, tmp_path: Path
+    ) -> None:
+        manager = TrustedFoldersManager()
+        manager.add_trusted(tmp_path)
+        session = manager.for_session()
+        assert session.is_trusted(tmp_path) is True
+
+        TRUSTED_FOLDERS_FILE.path.write_text(
+            f"trusted = []\nuntrusted = [{str(tmp_path.resolve())!r}]\n",
+            encoding="utf-8",
+        )
+
+        assert session.is_trusted(tmp_path) is False
+        assert manager.trust_status(tmp_path) is WorkspaceTrustStatus.UNTRUSTED
+
+    def test_a_check_walks_one_version_of_the_file_while_another_thread_rereads_it(
+        self, tmp_path: Path
+    ) -> None:
+        """*Prepare*: The file untrusts ``proj``; a session copy shares the
+            manager's decisions.
+        *Do*: Ask about ``proj/sub``; between its ``proj/sub`` step and its
+            ``proj`` step, the file becomes ``trusted=[proj],
+            untrusted=[proj/sub]`` and the session copy reads it, as a check
+            on another thread would.
+        *Assert*: ``proj/sub`` is untrusted, as both versions of the file say,
+            and the next check sees the new version.
+        """
+        # Prepare
+        proj = tmp_path.resolve() / "proj"
+        sub = proj / "sub"
+        manager = TrustedFoldersManager()
+        manager.add_untrusted(proj)
+        other_thread = manager.for_session()
+        rereads: list[Path] = []
+
+        def reread_mid_walk() -> None:
+            TRUSTED_FOLDERS_FILE.path.write_text(
+                f"trusted = [{str(proj)!r}]\nuntrusted = [{str(sub)!r}]\n",
+                encoding="utf-8",
+            )
+            assert other_thread.is_explicitly_untrusted(sub) is True
+            rereads.append(sub)
+
+        class RereadAfterFirstStep(type(sub)):
+            @property
+            def parent(self) -> Path:
+                if not rereads:
+                    reread_mid_walk()
+                return super().parent
+
+        # Do
+        trusted = manager.is_trusted(RereadAfterFirstStep(sub), resolved=True)
+
+        # Assert
+        assert rereads == [sub]
+        assert trusted is False
+        assert manager.find_trust_root(proj / "other") == proj
+
+    def test_a_reread_that_failed_is_tried_again_at_the_next_check(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        manager = TrustedFoldersManager()
+        manager.add_trusted(tmp_path)
+        session = manager.for_session()
+        TRUSTED_FOLDERS_FILE.path.write_text(
+            f"trusted = []\nuntrusted = [{str(tmp_path.resolve())!r}]\n",
+            encoding="utf-8",
+        )
+        real_read_lists = trusted_folders_module._read_lists
+
+        def sharing_violation(path: Path) -> tuple[list[str], list[str]]:
+            raise PermissionError(errno.EACCES, "held by another process")
+
+        monkeypatch.setattr("vibe.core.trusted_folders._read_lists", sharing_violation)
+        assert session.is_trusted(tmp_path) is True
+
+        monkeypatch.setattr("vibe.core.trusted_folders._read_lists", real_read_lists)
+        assert session.is_trusted(tmp_path) is False
+
+    def test_on_windows_a_reread_takes_a_free_lock_without_waiting(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "vibe.core.trusted_folders._READERS_KEEP_OUT_OF_SWAPS", True
+        )
+        waits: list[float | None] = []
+        real_locked = trusted_folders_module._locked
+
+        def locked(path: Path, *, wait_seconds: float | None = None):
+            waits.append(wait_seconds)
+            return real_locked(path, wait_seconds=wait_seconds)
+
+        session = TrustedFoldersManager().for_session()
+        TrustedFoldersManager().add_trusted(tmp_path)
+        monkeypatch.setattr("vibe.core.trusted_folders._locked", locked)
+
+        assert session.is_trusted(tmp_path) is True
+        assert waits == [0]
+
+    def test_on_windows_a_reread_reads_past_a_held_lock_without_waiting(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "vibe.core.trusted_folders._READERS_KEEP_OUT_OF_SWAPS", True
+        )
+        session = TrustedFoldersManager().for_session()
+        TrustedFoldersManager().add_trusted(tmp_path)
+        lock = TRUSTED_FOLDERS_FILE.path.resolve().with_name(
+            ".trusted_folders.toml.lock"
+        )
+
+        with lock.open("a+b") as handle:
+            acquire_file_lock(handle, blocking=True)
+            try:
+                started = time.monotonic()
+                trusted = session.is_trusted(tmp_path)
+                waited = time.monotonic() - started
+            finally:
+                release_file_lock(handle)
+
+        assert trusted is True
+        assert waited < 1.0, "a trust check never waits for the lock"
+
+    def test_a_check_during_an_answer_never_loses_another_process_s_decision(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """*Prepare*: Saving the trust prompt's answer fails.
+        *Do*: Answer "trust ``answered``". Between the answer's read of the
+            decisions and its storing them, another process untrusts
+            ``declined`` and a check on another thread reads the changed file.
+        *Assert*: The other process's decision and the answer are both still
+            seen afterwards.
+        """
+        # Prepare
+        answered, declined = tmp_path / "answered", tmp_path / "declined"
+        manager = TrustedFoldersManager()
+        check = threading.Thread(target=manager.is_trusted, args=(tmp_path,))
+        real_move = trusted_folders_module._move
+        write_as_another_process = trusted_folders_module._write_lists
+
+        def move_while_another_process_writes_and_a_check_runs(*args: Any) -> None:
+            if check.ident is None:
+                write_as_another_process(
+                    TRUSTED_FOLDERS_FILE.path, [], [str(declined.resolve())]
+                )
+                check.start()
+                check.join(timeout=0.2)
+            real_move(*args)
+
+        def save_fails(*_: object) -> None:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(
+            "vibe.core.trusted_folders._move",
+            move_while_another_process_writes_and_a_check_runs,
+        )
+        monkeypatch.setattr("vibe.core.trusted_folders._write_lists", save_fails)
+
+        # Do
+        manager.add_trusted(answered)
+        check.join()
+
+        # Assert
+        assert manager.is_explicitly_untrusted(declined) is True
+        assert manager.is_trusted(answered) is True
+
+    def test_an_answer_whose_save_fails_survives_a_check_during_the_save(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """*Prepare*: Saving the trust prompt's answer fails.
+        *Do*: Answer "trust ``answered``". While the answer waits for the
+            trust file's lock, another process untrusts ``declined``; while
+            the answer is being saved, a check on another thread reads the
+            changed file.
+        *Assert*: The answer is still held in memory, next to the other
+            process's decision.
+        """
+        # Prepare
+        answered, declined = tmp_path / "answered", tmp_path / "declined"
+        manager = TrustedFoldersManager()
+        check = threading.Thread(target=manager.is_trusted, args=(tmp_path,))
+        write_as_another_process = trusted_folders_module._write_lists
+        real_locked = trusted_folders_module._locked
+
+        def locked_after_another_process_writes(
+            path: Path, *, wait_seconds: float | None = None
+        ):
+            # At the answer's wait for the lock, before the check starts during
+            # the save. Checks on Windows take the lock without waiting.
+            if wait_seconds is None and check.ident is None:
+                write_as_another_process(
+                    TRUSTED_FOLDERS_FILE.path, [], [str(declined.resolve())]
+                )
+            return real_locked(path, wait_seconds=wait_seconds)
+
+        def a_check_then_the_save_fails(*_: object) -> None:
+            check.start()
+            check.join()
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(
+            "vibe.core.trusted_folders._locked", locked_after_another_process_writes
+        )
+        monkeypatch.setattr(
+            "vibe.core.trusted_folders._write_lists", a_check_then_the_save_fails
+        )
+
+        # Do
+        manager.add_trusted(answered)
+
+        # Assert
+        assert manager.is_trusted(answered) is True
+        assert manager.is_explicitly_untrusted(declined) is True
+
+    def test_an_answer_whose_save_failed_survives_a_later_check_on_another_thread(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """*Prepare*: After the manager loaded, another process untrusts
+            ``declined``. Saving the trust prompt's answer fails.
+        *Do*: Answer "trust ``answered``", then check on another thread, as
+            ``asyncio.to_thread`` does.
+        *Assert*: The check keeps the answer, next to the other process's
+            decision: the answer was held over the file as it was then.
+        """
+        # Prepare
+        answered, declined = tmp_path / "answered", tmp_path / "declined"
+        manager = TrustedFoldersManager()
+        TrustedFoldersManager().add_untrusted(declined)
+
+        def save_fails(*_: object) -> None:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr("vibe.core.trusted_folders._write_lists", save_fails)
+        manager.add_trusted(answered)
+        seen: list[bool | None] = []
+
+        # Do
+        check = threading.Thread(
+            target=lambda: seen.append(manager.is_trusted(answered))
+        )
+        check.start()
+        check.join()
+
+        # Assert
+        assert seen == [True]
+        assert manager.is_explicitly_untrusted(declined) is True
+
+    def test_an_answer_during_a_check_of_a_broken_file_is_kept(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """*Prepare*: The trust file becomes invalid TOML after the manager
+            loaded.
+        *Do*: A check finds the broken file. While it records that, the trust
+            prompt answers "trust ``answered``" on another thread; its save
+            fails on the broken file.
+        *Assert*: The answer is kept in memory, as the prompt promises for an
+            answer it could not save.
+        """
+        # Prepare
+        answered = tmp_path / "answered"
+        manager = TrustedFoldersManager()
+        TRUSTED_FOLDERS_FILE.path.write_text("trusted = [", encoding="utf-8")
+        answer = threading.Thread(target=manager.add_trusted, args=(answered,))
+        decisions = trusted_folders_module._Decisions
+        real_replace = decisions._replace
+
+        def replace_while_answering(self: Any, **changes: Any) -> Any:
+            if answer.ident is None:
+                answer.start()
+                answer.join(timeout=0.2)
+            return real_replace(self, **changes)
+
+        monkeypatch.setattr(decisions, "_replace", replace_while_answering)
+
+        # Do
+        manager.is_trusted(tmp_path)
+        answer.join()
+
+        # Assert
+        assert manager.is_trusted(answered) is True
+
+    def test_a_session_grant_survives_a_change_of_the_file(
+        self, tmp_path: Path
+    ) -> None:
+        session = TrustedFoldersManager().for_session()
+        session.trust_for_session(tmp_path / "granted")
+
+        TrustedFoldersManager().add_trusted(tmp_path / "other")
+
+        assert session.is_trusted(tmp_path / "granted") is True
+        assert session.is_trusted(tmp_path / "other") is True
+
+    def test_decisions_from_another_process_never_read_the_file(
+        self, tmp_path: Path
+    ) -> None:
+        copied = TrustedFoldersManager.from_decisions({
+            "trusted": [str(tmp_path.resolve())],
+            "untrusted": [],
+        })
+
+        TrustedFoldersManager().add_untrusted(tmp_path)
+
+        assert copied.is_trusted(tmp_path) is True
+
+    def test_handed_over_decisions_refuse_a_load_and_ignore_a_refresh(
+        self, tmp_path: Path
+    ) -> None:
+        """*Prepare*: Decisions handed over from another process; the trust
+            file then says the opposite.
+        *Do*: Refresh them, as a check and ``persisted_decisions`` do, and
+            load them.
+        *Assert*: The refresh keeps the handed-over decisions, and the load
+            refuses to read the file.
+        """
+        # Prepare
+        handed = {"trusted": [str(tmp_path.resolve())], "untrusted": []}
+        copied = TrustedFoldersManager.from_decisions(handed)
+        TrustedFoldersManager().add_untrusted(tmp_path)
+
+        # Do
+        copied._decisions.refresh()
+        after_refresh = copied.persisted_decisions()
+
+        # Assert
+        assert after_refresh == handed
+        with pytest.raises(RuntimeError, match="never read the trust file"):
+            copied._decisions.load()
+        assert copied.persisted_decisions() == handed
 
     def test_read_file_raises_on_an_unreadable_file_and_keeps_it(self) -> None:
         TRUSTED_FOLDERS_FILE.path.write_text("trusted = [", encoding="utf-8")

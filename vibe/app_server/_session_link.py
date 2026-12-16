@@ -45,6 +45,7 @@ if TYPE_CHECKING:
     )
     from vibe.app_server.server import AppServer
     from vibe.core.platform_auth import PlatformCredentialProvider
+    from vibe.utils.session_environment import SessionEnvironment
 
 
 class SessionLink:  # noqa: PLR0904 - forwards AppServer session services
@@ -81,6 +82,9 @@ class SessionLink:  # noqa: PLR0904 - forwards AppServer session services
     def api_key_policy(self) -> AbstractContextManager[None]:
         return self.server._api_key_policy()
 
+    def environment(self) -> SessionEnvironment | None:
+        return self.server.connection_environment
+
     def lender_availability(self) -> LenderAvailability:
         return self.server.lender_availability()
 
@@ -107,9 +111,9 @@ class SessionLink:  # noqa: PLR0904 - forwards AppServer session services
         return await self.server.read_peer_session(params)
 
     async def send_to_peer_session(
-        self, params: SessionPeerSendParams
+        self, params: SessionPeerSendParams, *, opening: asyncio.Event | None = None
     ) -> SessionPeerSendResponse:
-        return await self.server.send_to_peer_session(params)
+        return await self.server.send_to_peer_session(params, opening=opening)
 
     async def report_bot_approval(self, params: SessionBotApprovalParams) -> None:
         await self.server.report_bot_approval(params)

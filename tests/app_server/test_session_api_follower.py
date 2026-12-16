@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 import threading
 from typing import Any, cast
@@ -18,18 +19,28 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
 )
 from mistralai_vibe_local_harness.session_api.app_server.session.procedures import (
     SessionReadParams,
+    SubagentSession,
     TurnStartParams,
     TurnStartResponse,
 )
 from mistralai_vibe_local_harness.session_protocol import SessionStartParams
-from mistralai_vibe_local_harness.vibe import UnifiedHarnessSessionBackendHost
+from mistralai_vibe_local_harness.vibe import (
+    UnifiedHarnessSessionBackendHost,
+    _local_actions,
+)
 from mistralai_vibe_local_harness.vibe._host import _core_config
-from mistralai_vibe_local_harness.vibe._runtime_config import LocalRuntimeAdapterConfig
+from mistralai_vibe_local_harness.vibe._runtime_config import (
+    CompletionDelta,
+    LocalRuntimeAdapterConfig,
+)
 from mistralai_vibe_local_harness.vibe._session_api_events import (
     SessionApiEventGapError,
 )
 from tests.app_server._session_api_harness import use_answering_model
-from vibe.app_server import _session_api_follower as feed_module
+from vibe.app_server import (
+    _session_api_follower as feed_module,
+    _session_api_path as path_module,
+)
 from vibe.app_server._session_api_commands import (
     SessionApiCommands,
     StreamGapTranslation,
@@ -37,15 +48,17 @@ from vibe.app_server._session_api_commands import (
     _runtime_stream_gaps,
 )
 from vibe.app_server._session_api_follower import SessionApiFeed
+from vibe.app_server._session_api_path import SessionApiPath
 from vibe.app_server._session_api_session import ApiSessionState
 from vibe.app_server._session_follower import (
     EndedTurn,
     FollowedSessionState,
+    SessionAtOpen,
     SessionFollower,
     SessionFollowerConsumer,
 )
 from vibe.app_server._target_session_errors import target_stream_gaps
-from vibe.app_server.models import PublicTurn, PublicTurnStatus
+from vibe.app_server.models import PublicHistoryEntry, PublicTurn, PublicTurnStatus
 
 _TIMEOUT_S = 5
 
@@ -105,6 +118,8 @@ class _Commands:
     ) -> None:
         self._commands = commands
         self.transport = self
+        self.approvals = None
+        self.on_target = False
         self._api = SessionApiCommands(
             commands._session,
             None,
@@ -113,6 +128,7 @@ class _Commands:
             stream_gaps=stream_gaps or _runtime_stream_gaps,
             on_target=False,
         )
+        self.translate_stream_gaps = self._api.translate_stream_gaps
         self.gap_error: Callable[[], Exception] = lambda: SessionApiEventGapError(
             "fell behind"
         )
@@ -149,7 +165,7 @@ class _Commands:
         return read
 
     def read_stream(self, params: Any) -> AsyncIterator[Any]:
-        return self._api.read_stream(params)
+        return self.transport_stream(params)
 
     async def transport_stream(self, params: Any) -> AsyncIterator[Any]:
         self.streams_after.append(params.after_event_id)
@@ -163,6 +179,54 @@ class _Commands:
                 self.stream_failures -= 1
                 raise ConnectionError("stream lost")
             yield batch
+
+
+class _StubAdapter:
+    def __init__(self, session_id: str) -> None:
+        self.session_id = session_id
+        self._tool_bridge = None
+        self._translated_state = None
+        self._child_states: dict[str, Any] = {}
+        self._event_id = 0
+        self._events_subscribed = False
+        self._metadata = None
+        self._holding_announcements = 0
+        self._held_announcements: list[Any] = []
+        self.history_generation = 0
+
+    def _session_display_roots(self) -> tuple[Path, ...]:
+        return ()
+
+    def _observe_listed_children(self, items: Sequence[SubagentSession]) -> None:
+        pass
+
+    def _holding_announcements_for_update(self) -> AbstractContextManager[None]:
+        return nullcontext()
+
+    def _announcements_delivered(self) -> None:
+        pass
+
+    def _hold_undelivered_announcements(self) -> None:
+        pass
+
+    def _rewrite_timed_out_callback(self, raw_callback: object) -> object:
+        return raw_callback
+
+
+class _PathFeed:
+    def __init__(self, path: SessionApiPath, feed: SessionApiFeed) -> None:
+        self._path = path
+        self._feed = feed
+
+    async def start(self, follower: SessionFollower) -> None:
+        await self._feed.start(follower)
+
+    async def history_rewound(self) -> None:
+        await self._feed.history_rewound()
+
+    async def close(self) -> None:
+        await self._feed.close()
+        await self._path.close()
 
 
 async def _session(
@@ -180,12 +244,14 @@ async def _session(
     return host, commands
 
 
-def _feed(commands: _Commands) -> SessionApiFeed:
-    return SessionApiFeed(
-        commands,  # type: ignore[arg-type]
-        display_roots=lambda: (),
-        public_turn=_public_turn,
+def _feed(commands: _Commands, *, approvals: Any = None) -> Any:
+    path = SessionApiPath(
+        cast(Any, _StubAdapter(commands.session_id)), cast(Any, commands)
     )
+    if approvals is not None:
+        path._approvals = approvals
+        approvals.on_shown(path._show_approval)
+    return _PathFeed(path, path.follower_feed(public_turn_fn=_public_turn))
 
 
 async def _run_turn(commands: SessionApiCommands, text: str) -> None:
@@ -235,6 +301,105 @@ async def test_a_feed_closed_while_it_reads_starts_no_stream(
 
 
 @pytest.mark.asyncio
+async def test_gate_start_retry_does_not_repeat_entries_or_drop_live_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A gate failure after attachment retries without reporting the baseline again.
+    The attached stream still reports entries while the retry waits.
+    """
+    host, real = await _session(tmp_path, monkeypatch)
+    completion = _local_actions.execute_completion
+
+    async def streaming_completion(action: Any, *args: Any, **kwargs: Any) -> Any:
+        await kwargs["delta_sink"](
+            CompletionDelta(
+                action_id=action.action_id,
+                turn_id=action.turn_id,
+                text="answer",
+                restart=True,
+            )
+        )
+        return await completion(action, *args, **kwargs)
+
+    monkeypatch.setattr(_local_actions, "execute_completion", streaming_completion)
+    commands = _Commands(real)
+    feed = _feed(commands)
+    follower = SessionFollower(commands.session_id)
+    recorder = _Recorder()
+    reported: list[tuple[str, str]] = []
+
+    class _Entries(SessionFollowerConsumer):
+        def entry_reported(self, entry: PublicHistoryEntry) -> None:
+            reported.append((entry.id, str(entry.generation_status)))
+
+    follower.add_consumer(recorder)
+    follower.add_consumer(_Entries())
+    retrying = asyncio.Event()
+    release_retry = asyncio.Event()
+    gate_attempts: list[bool] = []
+    start_gate = feed._path._start_gate
+    ensure_following = feed._path.ensure_following
+
+    async def failing_gate(*, initial: bool = False) -> None:
+        gate_attempts.append(initial)
+        await start_gate(initial=initial)
+        if len(gate_attempts) == 1:
+            raise ConnectionError("initial gate reconciliation failed")
+
+    async def held_retry(**kwargs: Any) -> ApiSessionState | None:
+        if gate_attempts:
+            retrying.set()
+            await release_retry.wait()
+        return await ensure_following(**kwargs)
+
+    monkeypatch.setattr(feed._path, "_start_gate", failing_gate)
+    monkeypatch.setattr(feed._path, "ensure_following", held_retry)
+    try:
+        await _run_turn(real, "before attachment")
+        await follower.start(feed, at_open=SessionAtOpen(ended_turn_id=None))
+        baseline = list(reported)
+        assert baseline
+        await asyncio.wait_for(retrying.wait(), timeout=_TIMEOUT_S)
+
+        await _run_turn(real, "during retry")
+        await _until(recorder, 2)
+        during_retry = list(reported)
+        assert len(during_retry) > len(baseline)
+        assert during_retry[: len(baseline)] == baseline
+        live_entries = during_retry[len(baseline) :]
+        assert any(
+            (entry_id, "in_progress") in live_entries
+            and (entry_id, "completed") in live_entries
+            for entry_id, _status in live_entries
+        )
+        assert recorder.resets == 0
+
+        release_retry.set()
+        async with asyncio.timeout(_TIMEOUT_S):
+            while recorder.resets == 0:
+                recorder.changed.clear()
+                await recorder.changed.wait()
+        after_retry = list(reported)
+        await _run_turn(real, "after retry")
+        await _until(recorder, 3)
+
+        assert gate_attempts == [True, True]
+        assert len(commands.read_bookmarks) == 1
+        assert commands.streams_after == commands.read_bookmarks
+        assert after_retry == during_retry
+        assert len(reported) > len(after_retry)
+        assert len(reported) == len(set(reported))
+        assert len({ended.turn_id for ended in recorder.turn_ends}) == 3
+        assert len(recorder.turn_ends) == 3
+        assert recorder.resets == 1
+    finally:
+        release_retry.set()
+        await follower.close()
+        await real.close()
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_a_lost_stream_resumes_where_it_stopped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -244,6 +409,7 @@ async def test_a_lost_stream_resumes_where_it_stopped(
     end is reported once.
     """
     # Prepare
+    monkeypatch.setattr(path_module, "_RETRY_SECONDS", 0.01)
     monkeypatch.setattr(feed_module, "_RETRY_SECONDS", 0.01)
     host, real = await _session(tmp_path, monkeypatch)
     commands = _Commands(real)
@@ -295,7 +461,7 @@ async def test_a_rewind_with_nothing_left_to_drain_resets_at_once(
 
     # Assert
     assert recorder.resets == 1
-    assert elapsed < feed_module._DRAIN_SECONDS / 2
+    assert elapsed < path_module._DRAIN_TIMEOUT_SECONDS / 2
     await follower.close()
     await real.close()
     await host.shutdown()
@@ -344,6 +510,7 @@ async def test_a_failed_read_after_a_rewind_is_retried_and_following_resumes(
     the second. The reset and each Turn end are reported once.
     """
     # Prepare
+    monkeypatch.setattr(path_module, "_RETRY_SECONDS", 0.01)
     monkeypatch.setattr(feed_module, "_RETRY_SECONDS", 0.01)
     monkeypatch.setattr(feed_module, "_RETRY_MAX_SECONDS", 0.02)
     host, real = await _session(tmp_path, monkeypatch)
@@ -391,9 +558,10 @@ async def test_a_turn_between_the_old_stream_and_a_retried_read_is_reported(
     *Assert*: The read reports the Turn's end and its answer, once.
     """
     # Prepare
+    monkeypatch.setattr(path_module, "_RETRY_SECONDS", 0.01)
     monkeypatch.setattr(feed_module, "_RETRY_SECONDS", 0.01)
     monkeypatch.setattr(feed_module, "_RETRY_MAX_SECONDS", 0.02)
-    monkeypatch.setattr(feed_module, "_DRAIN_SECONDS", 0.05)
+    monkeypatch.setattr(path_module, "_DRAIN_TIMEOUT_SECONDS", 0.05)
     host, real = await _session(tmp_path, monkeypatch)
     commands = _Commands(real)
     follower = SessionFollower(commands.session_id)
@@ -557,6 +725,7 @@ async def test_a_target_runtime_stream_gap_is_picked_up_from_a_new_read(
     refused cursor, signals one history reset, and reports both Turn ends.
     """
     # Prepare
+    monkeypatch.setattr(path_module, "_RETRY_SECONDS", 30.0)
     monkeypatch.setattr(feed_module, "_RETRY_SECONDS", 30.0)
     host, real = await _session(tmp_path, monkeypatch)
     commands = _Commands(real, stream_gaps=target_stream_gaps)
@@ -795,12 +964,7 @@ async def test_hidden_approval_callbacks_do_not_change_followed_state_while_show
         notices += 1
 
     watch.listen(owner, on_change)
-    feed = SessionApiFeed(
-        commands,  # type: ignore[arg-type]
-        display_roots=lambda: (),
-        public_turn=_public_turn,
-        approvals=prompts,
-    )
+    feed = _feed(commands, approvals=prompts)
     await follower.start(feed)
 
     # 1. Turn starts -> running (1 notice).
@@ -975,12 +1139,7 @@ async def test_approval_shown_before_callback_opened_still_updates_followed_stat
         notices += 1
 
     watch.listen(owner, on_change)
-    feed = SessionApiFeed(
-        commands,  # type: ignore[arg-type]
-        display_roots=lambda: (),
-        public_turn=_public_turn,
-        approvals=prompts,
-    )
+    feed = _feed(commands, approvals=prompts)
     await follower.start(feed)
 
     # 1. Turn starts -> running (1 notice).
@@ -1038,6 +1197,69 @@ async def test_approval_shown_before_callback_opened_still_updates_followed_stat
 
     asking.cancel()
     await asyncio.gather(asking, return_exceptions=True)
+    await queue.put(None)
+    await follower.close()
+    await real.close()
+    await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_notice_only_batch_does_not_poison_follower_resume_cursor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Extension-only notice batches must not advance the follower's resume cursor."""
+    from mistralai_vibe_local_harness.session_api.app_server.session.models import (
+        TurnStartedEvent,
+        TurnState,
+    )
+    from mistralai_vibe_local_harness.vibe._session_api_extensions import (
+        StreamBatch,
+        VibeExtensionEvent,
+    )
+    from tests.app_server._session_api_harness import StreamBatches
+
+    monkeypatch.setattr(feed_module, "_RETRY_SECONDS", 0.01)
+    monkeypatch.setattr(feed_module, "_RETRY_MAX_SECONDS", 0.02)
+
+    host, real = await _session(tmp_path, monkeypatch)
+    sid = real.transport.session_id
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+
+    class _DroppingCommands(_Commands):
+        async def transport_stream(self, params: Any) -> AsyncIterator[Any]:
+            self.streams_after.append(params.after_event_id)
+            while (item := await queue.get()) is not None:
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+
+    commands = _DroppingCommands(real)
+    follower = SessionFollower(sid)
+    follower.add_consumer(_Recorder())
+    await follower.start(_feed(commands))
+
+    target_batch = StreamBatches(sid).batch(
+        TurnStartedEvent(turn=TurnState(id="turn-1", status="running"))
+    )
+    notice_batch = StreamBatch(
+        events=(
+            VibeExtensionEvent(
+                event_id="notice:fabricated-1",
+                emitted_at=1,
+                session_id=sid,
+                type="vibe.notice",
+                data={"message": "hook notice"},
+            ),
+        )
+    )
+    for item in (target_batch, notice_batch, RuntimeError("transient stream drop")):
+        await queue.put(item)
+
+    async with asyncio.timeout(_TIMEOUT_S):
+        while len(commands.streams_after) < 2:
+            await asyncio.sleep(0.01)
+
+    assert commands.streams_after[-1] == target_batch.events[-1].event_id
     await queue.put(None)
     await follower.close()
     await real.close()

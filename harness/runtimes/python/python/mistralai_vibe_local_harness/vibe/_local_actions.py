@@ -279,6 +279,7 @@ type PromptSource = Literal[
     "outside_roots_write",
     "unplaced_write",
     "risky_push",
+    "skipped_hooks",
     "secret_file_dump",
     "plain_ask",
     "hook",
@@ -1527,11 +1528,12 @@ class _LocalActionState:
             )
         try:
             context = self._hook_context(agent=agent, turn_id=action.turn_id)
-            # Each hook reviews the model's original completion, not a prior hook's
-            # replacement: a candidate carries assistant parts while a replacement is
-            # content blocks, so it cannot be fed back into the next hook's input without a
-            # lossy, protocol-undefined conversion.
-            hook_input = RustCompletionHookInput(candidate=action.input.candidate)
+            # Each hook reviews the model's original completion, and the context reading
+            # Core measured with it, not a prior hook's replacement: a candidate carries
+            # assistant parts while a replacement is content blocks, so it cannot be fed
+            # back into the next hook's input without a lossy, protocol-undefined
+            # conversion.
+            hook_input = action.input
 
             async def review(
                 handler: PostAgentTurnHookHandler,
@@ -2308,11 +2310,11 @@ class _LocalActionState:
                 f"This writes {_printable(unplaced)}, which cannot be checked "
                 "against the session's writable roots before it runs.",
             )
-        if outcome.push_hold is not None:
+        if outcome.git_hold is not None:
             return _Guard(
-                "risky_push",
-                _printable(outcome.push_hold.reason),
-                can_remember=outcome.push_hold.can_remember,
+                outcome.git_hold.kind,
+                _printable(outcome.git_hold.reason),
+                can_remember=outcome.git_hold.can_remember,
             )
         return None
 
@@ -2474,7 +2476,7 @@ class _LocalActionState:
             shell_read_allowlisted=outcome.shell_read_allowlisted,
             secret_dump=outcome.secret_dump,
             powershell=outcome.powershell,
-            push_hold=outcome.push_hold,
+            git_hold=outcome.git_hold,
         )
         call = ToolPolicyCall(
             session_id=self._session_id,

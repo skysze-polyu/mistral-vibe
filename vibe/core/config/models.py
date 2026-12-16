@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from enum import StrEnum, auto
 import logging
 import os
@@ -19,7 +19,6 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from vibe.config_values import (
     DEFAULT_THINKING_LEVELS,
@@ -35,36 +34,114 @@ from vibe.core.config._defaults import (
 from vibe.core.paths import SESSION_LOG_DIR
 from vibe.core.types import Backend
 from vibe.utils.platform import is_windows
+from vibe.utils.session_environment import session_getenv
 
 logger = logging.getLogger(__name__)
 
 
+_CLI_OIDC_SIGN_IN_EXPIRED_TEMPLATE = (
+    "Your Mistral sign-in has expired. "
+    "Run `vibe --setup` to sign in again, then retry "
+    "(or export {env_key} in the environment for unattended runs)."
+)
+_CLI_OIDC_SIGN_IN_EXPIRED_SHELL_IGNORED_TEMPLATE = (
+    "Your Mistral sign-in has expired. "
+    "Run `vibe --setup` to sign in again, then retry "
+    "(or use your shell {env_key} with `VIBE_AUTH_MECHANISM=api_key` for one run "
+    "or `/logout`)."
+)
+CLI_OIDC_SIGN_IN_EXPIRED_MESSAGE = _CLI_OIDC_SIGN_IN_EXPIRED_TEMPLATE.format(
+    env_key="MISTRAL_API_KEY"
+)
+CLI_OIDC_SIGN_IN_EXPIRED_SHELL_IGNORED_MESSAGE = (
+    _CLI_OIDC_SIGN_IN_EXPIRED_SHELL_IGNORED_TEMPLATE.format(env_key="MISTRAL_API_KEY")
+)
+
+
 class MissingAPIKeyError(RuntimeError):
     def __init__(
-        self, env_key: str, provider_name: str, *, keyring_error: str | None = None
+        self,
+        env_key: str,
+        provider_name: str,
+        *,
+        keyring_error: str | None = None,
+        oidc_expired: bool = False,
+        oidc_unreadable: str | None = None,
+        oidc_config_error: str | None = None,
+        shell_api_key_ignored: bool = False,
     ) -> None:
-        message = f"Missing {env_key} environment variable for {provider_name} provider"
         if keyring_error:
             message = (
                 f"Can't read {env_key} from the system keyring for {provider_name} "
                 f"provider ({keyring_error}). Unlock the system keyring or approve "
                 f"its prompt, or set the {env_key} environment variable"
             )
+        elif oidc_unreadable:
+            fallback = (
+                f"use your shell {env_key} with `VIBE_AUTH_MECHANISM=api_key` for one "
+                "run or `/logout`"
+                if shell_api_key_ignored
+                else f"export {env_key} in the environment for unattended runs"
+            )
+            message = (
+                "Can't read your Mistral sign-in from the credential store "
+                f"({oidc_unreadable}). Unlock the system keyring or approve "
+                f"its prompt, or {fallback}."
+            )
+        elif oidc_config_error:
+            fallback = (
+                f"use your shell {env_key} with `VIBE_AUTH_MECHANISM=api_key` for one "
+                "run or `/logout`"
+                if shell_api_key_ignored
+                else f"export {env_key} in the environment for unattended runs"
+            )
+            message = (
+                f"Invalid Mistral OIDC configuration ({oidc_config_error}). "
+                f"Fix your VIBE_CLI_OIDC_* environment variables, or {fallback}."
+            )
+        elif oidc_expired:
+            if shell_api_key_ignored:
+                message = (
+                    CLI_OIDC_SIGN_IN_EXPIRED_SHELL_IGNORED_MESSAGE
+                    if env_key == "MISTRAL_API_KEY"
+                    else _CLI_OIDC_SIGN_IN_EXPIRED_SHELL_IGNORED_TEMPLATE.format(
+                        env_key=env_key
+                    )
+                )
+            else:
+                message = (
+                    CLI_OIDC_SIGN_IN_EXPIRED_MESSAGE
+                    if env_key == "MISTRAL_API_KEY"
+                    else _CLI_OIDC_SIGN_IN_EXPIRED_TEMPLATE.format(env_key=env_key)
+                )
+        else:
+            message = (
+                f"Missing {env_key} environment variable for {provider_name} provider"
+            )
         super().__init__(message)
         self.env_key = env_key
         self.provider_name = provider_name
         self.keyring_error = keyring_error
+        self.oidc_expired = oidc_expired
+        self.oidc_unreadable = oidc_unreadable
+        self.oidc_config_error = oidc_config_error
 
 
-class ProjectContextConfig(BaseSettings):
-    model_config = SettingsConfigDict(extra="ignore")
+# The settings of the config groups below, which were ``BaseSettings``: their
+# defaults stay validated and unknown keys stay ignored. Being plain models,
+# they no longer read ``os.environ``, which GitPython changes on other threads.
+_GROUP_CONFIG = ConfigDict(extra="ignore", validate_default=True)
+
+
+class ProjectContextConfig(BaseModel):
+    model_config = _GROUP_CONFIG
 
     default_commit_count: int = 5
     timeout_seconds: float = 2.0
 
 
-class ExperimentsConfig(BaseSettings):
-    model_config = SettingsConfigDict(extra="ignore")
+class ExperimentsConfig(BaseModel):
+    model_config = _GROUP_CONFIG
 
     enable: bool = True
     api_host: str = "https://experiments.mistral.services/"
@@ -83,10 +160,10 @@ class UtilityFeature(StrEnum):
 ACTIVE_MODEL_SELECTOR = "active"
 
 
-class UtilityModelsConfig(BaseSettings):
+class UtilityModelsConfig(BaseModel):
     """Per-feature model aliases; empty means automatic selection."""
 
-    model_config = SettingsConfigDict(extra="ignore")
+    model_config = _GROUP_CONFIG
 
     title: str = ""
     smart_approve: str = ""
@@ -110,12 +187,12 @@ class UtilityModelsConfig(BaseSettings):
         ]
 
 
-class SessionLoggingConfig(BaseSettings):
+class SessionLoggingConfig(BaseModel):
     # Matches its sibling groups. Under per-field merging the union of keys
     # from every layer reaches the validator, so forbidding extras would turn
     # one unrecognised key in any layer -- a project file naming a setting from
     # a newer Vibe, say -- into a hard config-load failure.
-    model_config = SettingsConfigDict(extra="ignore")
+    model_config = _GROUP_CONFIG
 
     save_dir: str = ""
     session_prefix: str = "session"
@@ -177,6 +254,14 @@ class ProviderConfig(BaseModel):
     project_id: str = ""
     region: str = ""
     extra_headers: dict[str, str] = Field(default_factory=dict)
+    # HTTP headers filled from the environment of the client that opened the
+    # session (model-list fetches: the current connection's, else the app
+    # server's): maps HTTP header name -> environment variable name (e.g.
+    # ``{"x-project-id": "MISTRAL_PROJECT_ID"}``). Values are trimmed of spaces
+    # and tabs; unset or empty values, and values that are not printable ASCII
+    # on one line, are omitted. When present, an entry overrides any
+    # case-insensitive match in ``extra_headers``.
+    env_http_headers: dict[str, str] = Field(default_factory=dict)
     # A command, as an argument list run without a shell, that prints the
     # provider's credential on stdout: a bearer token on its own line, or AWS
     # ``credential_process`` JSON for ``bedrock-anthropic``, which signs. When
@@ -184,6 +269,37 @@ class ProviderConfig(BaseModel):
     # provider refuses the credential it printed, so a short-lived token is
     # refreshed without a restart. Vibe never obtains the credential itself.
     credential_command: list[str] = Field(default_factory=list)
+
+    @field_validator("env_http_headers")
+    @classmethod
+    def _validate_env_http_headers(cls, env_headers: dict[str, str]) -> dict[str, str]:
+        _validate_header_names(env_headers)
+        for name, env_var in env_headers.items():
+            if not _ENV_VAR_PATTERN.fullmatch(env_var):
+                raise ValueError(
+                    f"env_http_headers[{name!r}] must be a valid environment variable name"
+                )
+        return env_headers
+
+    def resolved_headers(self, env: Mapping[str, str]) -> dict[str, str]:
+        """Static ``extra_headers`` merged with ``env_http_headers`` read from ``env``."""
+        merged = dict(self.extra_headers)
+        for header_name, env_var in self.env_http_headers.items():
+            value = env.get(env_var, "").strip(" \t")
+            if not value:
+                continue
+            if not _HEADER_VALUE_PATTERN.fullmatch(value):
+                logger.warning(
+                    "Ignored env_http_headers[%r]: its value is not a valid "
+                    "HTTP header value (printable ASCII on one line)",
+                    header_name,
+                )
+                continue
+            target_lower = header_name.lower()
+            for existing in [k for k in merged if k.lower() == target_lower]:
+                del merged[existing]
+            merged[header_name] = value
+        return merged
 
     def _is_legacy_mistral_provider_without_backend(self) -> bool:
         return (
@@ -329,6 +445,19 @@ _LEGACY_STATIC_AUTH_KEYS = (
 )
 _ENV_VAR_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _HEADER_NAME_PATTERN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+# httpx encodes header values as ASCII and h11 refuses control characters.
+_HEADER_VALUE_PATTERN = re.compile(r"[\x21-\x7e]+(?:[ \t]+[\x21-\x7e]+)*")
+
+
+def _validate_header_names(names: Iterable[str]) -> None:
+    normalized_names: set[str] = set()
+    for name in names:
+        if not _HEADER_NAME_PATTERN.fullmatch(name):
+            raise ValueError(f"Invalid HTTP header name {name!r}")
+        normalized_name = name.lower()
+        if normalized_name in normalized_names:
+            raise ValueError(f"Duplicate HTTP header {name!r}")
+        normalized_names.add(normalized_name)
 
 
 class MCPStaticAuth(BaseModel):
@@ -361,14 +490,7 @@ class MCPStaticAuth(BaseModel):
     @field_validator("headers")
     @classmethod
     def _validate_headers(cls, headers: dict[str, str]) -> dict[str, str]:
-        normalized_names: set[str] = set()
-        for name in headers:
-            if not _HEADER_NAME_PATTERN.fullmatch(name):
-                raise ValueError(f"Invalid HTTP header name {name!r}")
-            normalized_name = name.lower()
-            if normalized_name in normalized_names:
-                raise ValueError(f"Duplicate HTTP header {name!r}")
-            normalized_names.add(normalized_name)
+        _validate_header_names(headers)
         return headers
 
     @field_validator("api_key_env")
@@ -427,7 +549,9 @@ class MCPStaticAuth(BaseModel):
         if (
             not has_explicit_api_key_header
             and self.api_key_env
-            and (token := os.getenv(self.api_key_env))
+            # The session's environment, else the process's: never a stored
+            # provider key (keyring, ``.env``), which this variable may name.
+            and (token := session_getenv(self.api_key_env))
         ):
             hdrs[self.api_key_header] = self.api_key_format.format(token=token)
         return hdrs
@@ -438,7 +562,8 @@ class MCPOAuth(BaseModel):
 
     type: Literal["oauth"]
     scopes: list[str] = Field(
-        description="OAuth scopes to request. Pass an empty list to accept the AS default."
+        default_factory=list,
+        description="OAuth scopes to request. Empty or omitted accepts the AS default.",
     )
     client_id: str | None = Field(
         default=None,
@@ -526,6 +651,29 @@ class MCPStdio(_MCPBase):
 
 
 def _split_command(command: str) -> list[str]:
+    try:
+        argv = _lex_command(command)
+    except ValueError:
+        if path_argv := _split_at_existing_path(command):
+            return path_argv
+        raise
+    if argv and Path(argv[0]).is_absolute() and not os.path.isfile(argv[0]):
+        return _split_at_existing_path(command) or argv
+    return argv
+
+
+def _split_at_existing_path(command: str) -> list[str] | None:
+    # Keep an unquoted absolute path with spaces whole when it names an existing file.
+    command = command.strip()
+    ends = [m.start() for m in re.finditer(r"\s+", command)] + [len(command)]
+    for end in reversed(ends):
+        path = command[:end]
+        if Path(path).is_absolute() and os.path.isfile(path):
+            return [path, *_lex_command(command[end:])]
+    return None
+
+
+def _lex_command(command: str) -> list[str]:
     if not is_windows():
         return shlex.split(command)
     # Backslash is the Windows path separator, not an escape: keep it literal and

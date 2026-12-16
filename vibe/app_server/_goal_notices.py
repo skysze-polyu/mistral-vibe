@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
+from vibe.app_server._goal_state import budget_name
 from vibe.app_server.models import (
     GoalNoticeDetail,
     GoalNoticeEvent,
@@ -18,6 +19,8 @@ from vibe.app_server.models import (
 )
 
 __all__ = [
+    "GOAL_CONTINUATION_ID_PREFIX",
+    "MODEL_GOAL_SET_ID_PREFIX",
     "GoalNotice",
     "change_notice",
     "continuation_notice",
@@ -25,6 +28,12 @@ __all__ = [
     "with_block_cause",
     "with_turn_failure",
 ]
+
+# The id of a continuation's hidden message, and of its notice, starts so.
+GOAL_CONTINUATION_ID_PREFIX = "goal-continuation-"
+# The id of the "set" notice of a goal the model created starts so: a rewind
+# goes back before the user's message that asked for it, not to the notice.
+MODEL_GOAL_SET_ID_PREFIX = "goal-notice-model-"
 
 # The turn error quoted in a notice: enough to name the cause, a row or two.
 MAX_NOTICE_ERROR_CHARS = 300
@@ -35,6 +44,8 @@ class GoalNotice:
     message: str
     detail: GoalNoticeDetail
     level: str = "info"
+    # The history entry id to record it under; a fresh one when unset.
+    entry_id: str | None = None
 
 
 _USER_EVENTS: dict[str, GoalNoticeEvent] = {
@@ -68,7 +79,7 @@ _MESSAGES: dict[GoalNoticeEvent, str] = {
     "continued": "Working on the goal",
     "completed": "Goal complete",
     "blocked": "Goal blocked",
-    "budget_limited": "Goal budget reached",
+    "budget_limited": "Goal stopped: budget reached",
     "usage_limited": "Goal stopped: no credit left",
     "interrupted": "Goal paused: turn interrupted",
 }
@@ -173,6 +184,8 @@ def _notice(
     continuation: int | None = None,
 ) -> GoalNotice:
     message = _MESSAGES[event]
+    if event == "budget_limited":
+        message = f"Goal stopped: {budget_name(goal.reached_budget)} reached"
     if objective:
         message = f"{message}: {goal.objective}"
     level = "warning" if event in {"blocked", "usage_limited"} else "info"
@@ -189,5 +202,8 @@ def _notice(
             tokens_used=goal.tokens_used,
             token_budget=goal.token_budget,
             time_used_seconds=goal.time_used_seconds,
+            cost=goal.cost,
+            cost_budget_usd=goal.cost_budget_usd,
+            reached_budget=goal.reached_budget,
         ),
     )

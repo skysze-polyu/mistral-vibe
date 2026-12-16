@@ -6,7 +6,7 @@ use tokio::sync::mpsc;
 
 use super::clear::clear_history;
 use super::simple::{
-    add_text, copy_last_agent_message, help_text, read_log, reload_config, rename_session, whoami,
+    add_text, copy_last_agent_message, help_text, read_log, reload_config, rename_session,
     DATA_RETENTION_MESSAGE,
 };
 use super::stress;
@@ -26,11 +26,15 @@ pub(super) fn run_command(
     crate::telemetry::slash_command_used(app, command, "builtin");
     match command {
         "/exit" => return true,
+        "/logout" => super::logout::run(app, client),
         "/config" => config::open(app, client, config_tx),
         "/release-notes" | "/whatsnew" => crate::release_notes::open(app),
         "/voice" => crate::voice_app::open(app),
         "/proxy-setup" => crate::proxy_setup::open(app, client),
-        "/theme" => theme_picker::open(app),
+        "/theme" => {
+            crate::terminal_events::refresh_palette();
+            theme_picker::open(app);
+        }
         "/model" => model_picker::open(app, client),
         "/thinking" => super::thinking::command(app, client, command_args(value)),
         "/log-level" => log_level_picker::open(app),
@@ -57,6 +61,7 @@ pub(super) fn run_command(
         "/clear" | "/new" | "/clean" => clear_history(app, client, value),
         "/compact" => super::compact::start_compact(app, client, value),
         "/copy" => copy_last_agent_message(app),
+        "/find" => crate::transcript_search::command(app, command_args(value)),
         "/raw" => super::raw::command(app, command_args(value)),
         "/paste-image" => paste_image::request(app, true, false),
         "/status" => super::provider_auth::status(app, client),
@@ -75,7 +80,7 @@ pub(super) fn run_command(
             let args = command_args(value);
             super::retry::start_retry(app, client, args);
         }
-        "/whoami" => whoami(app, client),
+        "/whoami" => super::whoami::run(app, client),
         "/data-retention" => add_text(app, DATA_RETENTION_MESSAGE),
         "/stress" => {
             let args = command_args(value);

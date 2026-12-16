@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 import json
 from pathlib import Path
 import subprocess
@@ -9,9 +9,11 @@ import sys
 import textwrap
 from typing import Any
 
+from pydantic import JsonValue
 import pytest
 
 from vibe.app_server._session_data_store import (
+    HOST_EFFECTS_FILENAME,
     TOOL_CALLS_FILENAME,
     SessionDataStore,
     read_session_metadata,
@@ -109,6 +111,235 @@ def test_an_older_file_reads_with_the_defaults(tmp_path: Path) -> None:
     assert "title_source" not in metadata.model_fields_set
     assert metadata.artifacts == []
     assert metadata.pinned_at is None
+
+
+@pytest.mark.parametrize("field", ["token_usage", "context_usage"])
+def test_saved_usage_is_optional_and_invalid_usage_is_dropped_alone(
+    tmp_path: Path, field: str
+) -> None:
+    old = _metadata()
+    assert getattr(old, field) is None
+    assert field not in old.model_dump()
+
+    _write_raw(
+        tmp_path,
+        {
+            **_REQUIRED,
+            "title": "Kept",
+            field: {"input_tokens": -1, "output_tokens": 2, "total_tokens": 1},
+        },
+    )
+    metadata = read_session_metadata(tmp_path)
+    assert metadata is not None
+    assert metadata.title == "Kept"
+    assert getattr(metadata, field) is None
+    assert field not in metadata.model_fields_set
+
+
+@pytest.mark.asyncio
+async def test_measurement_writes_preserve_nested_future_fields(tmp_path: Path) -> None:
+    from mistralai_vibe_local_harness.session_protocol import (
+        IdleSessionStatus,
+        PublicSession,
+        TokenUsage,
+    )
+    from vibe.app_server._unified_harness_backend_adapter import (
+        _build_unified_session_metadata,
+    )
+
+    usage = {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12}
+    _write_raw(
+        tmp_path,
+        {
+            **_REQUIRED,
+            "token_usage": {**usage, "future": {"kept": True}},
+            "context_usage": {**usage, "future": [1, 2]},
+        },
+    )
+    store = SessionDataStore(tmp_path)
+    await store.update_metadata(
+        lambda current: (
+            current.model_copy(update={"title": "Changed"})
+            if current is not None
+            else None
+        )
+    )
+    assert _read_raw(tmp_path)["token_usage"]["future"] == {"kept": True}
+    measured = TokenUsage(
+        input_tokens=20, output_tokens=4, total_tokens=24, cached_input_tokens=7
+    )
+    session = PublicSession(
+        id="s1",
+        status=IdleSessionStatus(),
+        created_at=1,
+        updated_at=2,
+        token_usage=measured,
+        context_usage=measured,
+    )
+    previous = store.read_metadata()
+    assert previous is not None
+    updated = _build_unified_session_metadata(session, "/work", previous=previous)
+    await store.write_metadata(updated, base=previous)
+    raw = _read_raw(tmp_path)
+    assert raw["token_usage"] == {
+        **measured.model_dump(by_alias=False),
+        "future": {"kept": True},
+    }
+    assert raw["context_usage"] == {
+        **measured.model_dump(by_alias=False),
+        "future": [1, 2],
+    }
+
+    absent = session.model_copy(update={"token_usage": None, "context_usage": None})
+    kept = _build_unified_session_metadata(absent, "/work", previous=updated)
+    assert kept.token_usage == updated.token_usage
+    assert kept.context_usage == updated.context_usage
+    fork = _build_unified_session_metadata(
+        absent.model_copy(update={"id": "fork"}), "/work", previous=updated
+    )
+    assert fork.token_usage is None
+    assert fork.context_usage is None
+    measured_fork = _build_unified_session_metadata(
+        session.model_copy(update={"id": "fork"}), "/work", previous=updated
+    )
+    assert measured_fork.token_usage is not None
+    assert measured_fork.token_usage.model_dump() == measured.model_dump(by_alias=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["token_usage", "context_usage"])
+@pytest.mark.parametrize("had_extra", [False, True])
+async def test_stale_usage_writes_replace_atomic_counters_and_keep_concurrent_extras(
+    tmp_path: Path, field: str, had_extra: bool
+) -> None:
+    usage = {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12}
+    _write_raw(
+        tmp_path,
+        {**_REQUIRED, field: {**usage, **({"future": "old"} if had_extra else {})}},
+    )
+    store = SessionDataStore(tmp_path)
+    base = store.read_metadata()
+    assert base is not None
+    saved = getattr(base, field)
+    incoming = base.model_copy(
+        update={
+            field: saved.model_copy(update={"input_tokens": 20, "total_tokens": 22})
+        }
+    )
+    concurrent = {
+        **usage,
+        "output_tokens": 4,
+        "total_tokens": 14,
+        "cached_input_tokens": 7,
+        "future": {"new": True},
+        "added_later": [1, 2],
+    }
+    await store.patch_metadata_fields({field: concurrent})
+
+    written = await store.write_metadata(incoming, base=base)
+
+    expected = {
+        **concurrent,
+        "input_tokens": 20,
+        "output_tokens": 2,
+        "total_tokens": 22,
+        "cached_input_tokens": 0,
+    }
+    assert _read_raw(tmp_path)[field] == expected
+    assert getattr(written, field).model_dump() == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["token_usage", "context_usage"])
+async def test_stale_usage_writes_apply_intentional_extra_changes(
+    tmp_path: Path, field: str
+) -> None:
+    usage = {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12}
+    _write_raw(tmp_path, {**_REQUIRED, field: {**usage, "future": "old"}})
+    store = SessionDataStore(tmp_path)
+    base = store.read_metadata()
+    assert base is not None
+    incoming = base.model_copy(
+        update={
+            field: getattr(base, field).model_copy(
+                update={"future": "intentional", "added_here": [3]}
+            )
+        }
+    )
+    concurrent = {**usage, "cached_input_tokens": 7, "future": "other", "kept": 1}
+    await store.patch_metadata_fields({field: concurrent})
+
+    written = await store.write_metadata(incoming, base=base)
+
+    expected = {
+        **concurrent,
+        "cached_input_tokens": 0,
+        "future": "intentional",
+        "added_here": [3],
+    }
+    assert _read_raw(tmp_path)[field] == expected
+    assert getattr(written, field).model_dump() == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["token_usage", "context_usage"])
+@pytest.mark.parametrize("whole_base_absent", [False, True])
+@pytest.mark.parametrize("incoming_extras", [False, True])
+async def test_first_usage_write_keeps_concurrently_added_extras(
+    tmp_path: Path, field: str, whole_base_absent: bool, incoming_extras: bool
+) -> None:
+    _write_raw(tmp_path, _REQUIRED)
+    store = SessionDataStore(tmp_path)
+    base = None if whole_base_absent else store.read_metadata()
+    usage = {
+        "input_tokens": 20,
+        "output_tokens": 2,
+        "total_tokens": 22,
+        "cached_input_tokens": 0,
+    }
+    incoming = _metadata(**{
+        field: {
+            **usage,
+            **({"future": "incoming", "added_here": [3]} if incoming_extras else {}),
+        }
+    })
+    concurrent = {
+        "input_tokens": 10,
+        "output_tokens": 4,
+        "total_tokens": 14,
+        "cached_input_tokens": 7,
+        "future": {"new": True},
+        "added_later": [1, 2],
+    }
+    await store.patch_metadata_fields({field: concurrent})
+
+    written = await store.write_metadata(incoming, base=base)
+
+    expected = {**concurrent, **usage}
+    if incoming_extras:
+        expected["added_here"] = [3]
+        if not whole_base_absent:
+            expected["future"] = "incoming"
+    assert _read_raw(tmp_path)[field] == expected
+    assert getattr(written, field).model_dump() == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["token_usage", "context_usage"])
+async def test_an_explicit_none_clears_saved_usage(tmp_path: Path, field: str) -> None:
+    usage = {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12}
+    _write_raw(tmp_path, {**_REQUIRED, field: {**usage, "future": "old"}})
+    store = SessionDataStore(tmp_path)
+    base = store.read_metadata()
+    assert base is not None
+    await store.patch_metadata_fields({field: {**usage, "future": "new"}})
+
+    written = await store.write_metadata(
+        base.model_copy(update={field: None}), base=base
+    )
+
+    assert field not in _read_raw(tmp_path)
+    assert getattr(written, field) is None
 
 
 def test_an_invalid_field_is_dropped_alone(tmp_path: Path) -> None:
@@ -375,6 +606,7 @@ async def test_delete_removes_only_the_app_servers_files(tmp_path: Path) -> None
     store = SessionDataStore(tmp_path)
     await store.write_metadata(_metadata(), base=None)
     await store.append_tool_call("s1", "call_1", {"approval": {"decision": "approve"}})
+    await store.append_host_effects([{"id": "shell-1", "type": "effect"}])
     (tmp_path / "meta.json.unreadable-20261123T100000000000Z").write_text("{")
     (tmp_path / "CURRENT").write_text("generation-1")
 
@@ -640,3 +872,99 @@ async def test_writes_keep_no_lock_file_in_session_folders_and_bound_pool(
         path.name.startswith(".vibe-meta-") and path.name.endswith(".lock")
         for path in lock_files
     )
+
+
+@pytest.mark.asyncio
+async def test_host_effects_read_back_in_order_each_as_last_written(
+    tmp_path: Path,
+) -> None:
+    store = SessionDataStore(tmp_path)
+    await store.append_host_effects([{"id": "shell-1", "title": "first"}])
+    await store.append_host_effects([
+        {"id": "worktree-1", "title": "worktree"},
+        {"id": "shell-1", "title": "first again"},
+    ])
+    with (tmp_path / HOST_EFFECTS_FILENAME).open("a", encoding="utf-8") as handle:
+        handle.write("not json\n")
+        handle.write(json.dumps({"v": 2, "entry": {"id": "from-a-newer-build"}}) + "\n")
+        handle.write(json.dumps({"v": 1, "entry": {"title": "no id"}}) + "\n")
+
+    rows = store.read_host_effects()
+
+    assert rows == [
+        {"id": "shell-1", "title": "first again"},
+        {"id": "worktree-1", "title": "worktree"},
+    ]
+    assert (tmp_path / HOST_EFFECTS_FILENAME).stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.asyncio
+async def test_keeping_host_effects_keeps_the_lines_this_build_cannot_read(
+    tmp_path: Path,
+) -> None:
+    store = SessionDataStore(tmp_path)
+    await store.append_host_effects([{"id": "shell-1"}, {"id": "shell-2"}])
+    newer = {"v": 2, "entry": {"id": "from-a-newer-build", "shape": "unknown"}}
+    with (tmp_path / HOST_EFFECTS_FILENAME).open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(newer) + "\n")
+
+    await store.keep_host_effects(lambda entry: entry.get("id") != "shell-1")
+    lines = (tmp_path / HOST_EFFECTS_FILENAME).read_text(encoding="utf-8")
+    await store.keep_host_effects(lambda entry: False)
+
+    assert [json.loads(line) for line in lines.splitlines()] == [
+        {"v": 1, "entry": {"id": "shell-2"}},
+        {"v": 2, "entry": {"id": "from-a-newer-build", "shape": "unknown"}},
+    ]
+    assert not (tmp_path / HOST_EFFECTS_FILENAME).exists()
+
+
+@pytest.mark.asyncio
+async def test_a_fork_copies_the_host_effects_it_keeps_as_written(
+    tmp_path: Path,
+) -> None:
+    # Prepare
+    source = SessionDataStore(tmp_path / "source")
+    fork = SessionDataStore(tmp_path / "fork")
+    (tmp_path / "fork").mkdir()
+    await source.append_host_effects([{"id": "shell-1"}, {"id": "shell-2"}])
+    newer = {"v": 2, "entry": {"id": "from-a-newer-build", "shape": "unknown"}}
+    with (tmp_path / "source" / HOST_EFFECTS_FILENAME).open(
+        "a", encoding="utf-8"
+    ) as handle:
+        handle.write(json.dumps(newer) + "\n")
+
+    async def keep() -> Callable[[Mapping[str, JsonValue]], bool]:
+        return lambda entry: entry.get("id") != "shell-2"
+
+    # Do
+    await source.copy_host_effects_to(fork, keep=keep)
+
+    # Assert
+    lines = (tmp_path / "fork" / HOST_EFFECTS_FILENAME).read_text(encoding="utf-8")
+    assert [json.loads(line) for line in lines.splitlines()] == [
+        {"v": 1, "entry": {"id": "shell-1"}},
+        newer,
+    ]
+    assert (tmp_path / "fork" / HOST_EFFECTS_FILENAME).stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.asyncio
+async def test_a_fork_of_a_session_without_host_effects_writes_none(
+    tmp_path: Path,
+) -> None:
+    # Prepare
+    asked: list[bool] = []
+
+    async def keep() -> Callable[[Mapping[str, JsonValue]], bool]:
+        asked.append(True)
+        return lambda _: True
+
+    # Do
+    await SessionDataStore(tmp_path / "source").copy_host_effects_to(
+        SessionDataStore(tmp_path / "fork"), keep=keep
+    )
+
+    # Assert
+    assert not asked
+    assert not (tmp_path / "fork" / HOST_EFFECTS_FILENAME).exists()

@@ -47,13 +47,14 @@ fn start(app: &mut App, client: &Arc<Client>, command: String) {
     else {
         return;
     };
-    app.begin_command_loading();
+    app.begin_command_loading(crate::ui::loading::COMMAND_LOADING_STATUS);
     app.terminal_notifier.clear_outcome();
     let operation_id = new_message_id();
     app.session.shell_operation_id = Some(operation_id.clone());
     app.session.shell_started_at = Some(crate::clock::now());
     app.session.shell_request_started = false;
     app.session.shell_rpc_completed = false;
+    app.session.shell_entry_left_out = false;
     app.session.shell_interrupt_requested = false;
     app.view
         .loading

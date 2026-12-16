@@ -36,8 +36,13 @@ pub(crate) enum ToolExecutionState {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum LargeOutputSource {
-    Direct { call: ExternalToolCall },
+    Direct {
+        call: ExternalToolCall,
+        /// How long the tool ran, when it ran.
+        duration_ms: Option<u64>,
+    },
     RunTypescript,
 }
 
@@ -614,7 +619,7 @@ mod tests {
         let system_prompt = message_text(&step.state.context.messages()[0]);
         assert!(system_prompt.contains("- UserLibrary"));
         assert!(!system_prompt.contains("Read user libraries."));
-        assert!(system_prompt.contains("<name>userLibrary</name>"));
+        assert!(system_prompt.contains("- userLibrary: "));
         let Some(Action::Completion {
             model_input:
                 ModelInputUpdate {
@@ -659,8 +664,8 @@ mod tests {
         .unwrap();
 
         let system_prompt = message_text(&step.state.context.messages()[0]);
-        assert!(system_prompt.contains("<name>acme.tools:prepare-report</name>"));
-        assert!(system_prompt.contains("<name>acme_tools:summarize</name>"));
+        assert!(system_prompt.contains("- acme.tools:prepare-report: "));
+        assert!(system_prompt.contains("- acme_tools:summarize: "));
         let Some(Action::Completion {
             model_input:
                 ModelInputUpdate {

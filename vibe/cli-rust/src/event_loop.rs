@@ -23,6 +23,9 @@ pub(crate) mod keys;
 #[doc(hidden)]
 pub use keys::route_key;
 pub mod notifications;
+mod paste;
+#[doc(hidden)]
+pub use paste::route as route_paste;
 mod steady;
 mod suspend;
 
@@ -98,14 +101,15 @@ pub struct EventLoop {
     pub terminal_guard: crate::terminal::TerminalGuard,
     pub app: App,
     pub client: Arc<Client>,
-    /// The live app-server child; replaced by a fresh spawn after the
-    /// missing-key wizard (the old child cannot see the persisted key).
-    pub child: Option<crate::server::child::ChildHandle>,
+    /// The live app-server; the missing-key wizard replaces it with a fresh private child.
+    pub server: Option<crate::server::ServerHandle>,
     /// The launch used for the first spawn; reused by that replacement.
     pub launch: crate::server::process::Launch,
     pub config_tx: mpsc::Sender<config::Loaded>,
     pub sources: EventSources,
     pub input: mpsc::Receiver<crossterm::event::Event>,
+    /// Input the terminal sent before the loop existed, handled first, oldest first.
+    pub held_input: Vec<crossterm::event::Event>,
     /// Pauses `input` while the external editor owns the terminal.
     pub input_reader: crate::terminal_events::Reader,
     pub crash_rx: watch::Receiver<bool>,
@@ -169,6 +173,7 @@ impl EventLoop {
         }
         crate::terminal::draw(&mut self.terminal, &mut self.app)?;
         crate::program_resume::flush(&mut self.app);
+        crate::terminal_cwd::flush(&mut self.app);
         timings.record("first_draw");
         crate::startup::mark_first_draw();
         crate::event_handler::flush_startup_telemetry(&mut self.app);
@@ -200,15 +205,15 @@ impl EventLoop {
         // Stop narration so the clip ends with the TUI and `read_aloud.ended` is
         // queued before the session/stop telemetry flush.
         crate::turn_summary::cancel(&mut self.app);
-        // Closing input cancels the stream without joining an OS reader thread.
-        self.input.close();
-        let paused = self.input_reader.pause().await;
-        if let Some(reason) = quit_reason {
-            crate::program_resume::shutdown(&mut self.app, reason);
-        }
-        crate::terminal_notifier::shutdown(&mut self.app.terminal_notifier);
-        self.terminal_guard.finish(&paused);
-        crate::terminal::release(self.terminal);
+        let _paused = release_terminal(
+            &mut self.app,
+            &mut self.input,
+            &self.input_reader,
+            self.terminal_guard,
+            self.terminal,
+            quit_reason,
+        )
+        .await;
         // Read the exit summary while the server is still alive, before the
         // session/stop drain; only a clean exit prints the resume block.
         let summary = match &result {
@@ -219,6 +224,7 @@ impl EventLoop {
         // worktree cleanup.
         if result.is_ok() {
             session_exit::print_session_resume_message(summary.as_ref());
+            session_exit::print_exit_message(self.app.exit_message.as_deref());
         }
         // Worktree exit cleanup runs while the server still serves requests:
         // session/stop is its exit signal, and the remove questions must be
@@ -238,7 +244,7 @@ impl EventLoop {
                 _ = self.shutdown.wait() => {}
             }
         }
-        // stdin EOF is the server's exit signal; without it the reader task's
+        // EOF is a private server's exit signal; without it the reader task's
         // writer clone keeps the pipe open and wait_with_grace always SIGKILLs.
         self.client.close_stdin().await;
         // Graceful child shutdown: session/stop was sent above, wait then reap.
@@ -246,15 +252,36 @@ impl EventLoop {
         // already restored. The server's own exit code after a stop is not
         // reportable: its close() cancels the readline serve task, so it always
         // exits non-zero even on a clean stop.
-        if let Some(child) = self.child.take() {
-            match child.wait_with_grace().await {
-                Some(status) => tracing::debug!("app-server reaped: {status}"),
-                None => tracing::debug!("app-server SIGKILLed after grace"),
-            }
+        if let Some(server) = self.server.take() {
+            server.finish("exit").await;
         }
         crate::observability::memory::log_exit_rss();
         RunOutcome::Finished { result, summary }
     }
+}
+
+/// Give the terminal back on a quit: input closed and the reader paused before the restore, so
+/// no report in flight (a mouse move) is echoed into the shell. Keep the returned pause until the
+/// process stops reading the terminal: dropping it resumes the reader.
+pub async fn release_terminal(
+    app: &mut App,
+    input: &mut mpsc::Receiver<crossterm::event::Event>,
+    input_reader: &crate::terminal_events::Reader,
+    terminal_guard: crate::terminal::TerminalGuard,
+    terminal: crate::terminal::Tui,
+    quit_reason: Option<QuitReason>,
+) -> crate::terminal_events::Paused {
+    // Closing input cancels the stream without joining an OS reader thread.
+    input.close();
+    let paused = input_reader.pause().await;
+    if let Some(reason) = quit_reason {
+        crate::program_resume::shutdown(app, reason);
+    }
+    crate::terminal_notifier::shutdown(&mut app.terminal_notifier);
+    crate::terminal_cwd::shutdown(app);
+    terminal_guard.finish(&paused);
+    crate::terminal::release(terminal);
+    paused
 }
 
 /// Flush queued telemetry, then `session/stop`, so exit-time events such as

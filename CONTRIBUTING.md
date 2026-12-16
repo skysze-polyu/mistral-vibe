@@ -96,17 +96,92 @@ This section is for developers who want to set up the repository for local devel
 package (`vibe-acp` and `vibe-app-server`), the Rust terminal UI, and the
 Unified Harness runtime. The build requires a working Rust toolchain and fails
 if either native component cannot be built.
-On Linux, a wheel built from a checkout is a portable `manylinux_2_28` wheel:
-the terminal UI is linked with zig for glibc 2.28, like the published Linux
-wheels. Voice mode needs no audio development package: miniaudio loads ALSA or
-PulseAudio at runtime. `CARGO_BUILD_FLAGS=--no-default-features` builds the
-terminal UI without voice mode.
+On glibc Linux, a wheel built from a checkout defaults to portable
+`manylinux_2_28`: the terminal UI is linked with zig for glibc 2.28. On native
+musl Linux, it defaults to `musllinux_1_2` without zig or a ziglang build dependency. The primary musl
+wheel target is x86_64, tested on Alpine 3.21 with CPython 3.12; the combined
+wheel includes the Local Harness extension and the Rust CLI.
+
+To build an x86_64 musl wheel on a musl build host, with its native Rust target
+and C/C++ development toolchain installed:
+
+```bash
+CARGO_BUILD_FLAGS=--no-default-features \
+MATURIN_PEP517_ARGS="--target x86_64-unknown-linux-musl --compatibility musllinux_1_2" \
+uv build --wheel --python 3.12
+```
+
+Install a matching wheel with `uv pip install /path/to/mistral_vibe-*.whl` in
+an activated environment. The wheel bundles both native components, so using
+it does not require Rust; building from source still needs Python 3.12+, uv,
+Rust, and the platform's usual compiler, linker and development headers.
+Chimera Linux source/archive support is deferred, not covered by this target.
+
+The backend resolves the target from Maturin's `--target`, then
+`CARGO_BUILD_TARGET`, then `rustc -vV` (with an interpreter-loader fallback
+when rustc is unavailable). Both native components use that same target.
+For 32-bit Python on AMD64 Windows, Maturin selects `i686-pc-windows-msvc`
+for both components; conflicting target overrides fail before building.
+The backend passes the resolved target explicitly even for native builds,
+overriding `[build].target` in Cargo configuration rather than parsing it.
+A custom or unresolved target present only in Cargo config is therefore
+ignored, not rejected: to request another target, use the inputs below.
+Set it through `MATURIN_PEP517_ARGS` or `uv build --config-setting
+maturin.build-args="--target x86_64-unknown-linux-musl --compatibility musllinux_1_2"`.
+Maturin's `maturin.build-args` config key is preferred over legacy `build-args`;
+either replaces, rather than appends to, `MATURIN_PEP517_ARGS`. A conflicting
+CLI-only `--target` in `CARGO_BUILD_FLAGS` fails before building. Custom Cargo
+JSON targets are not supported by the combined backend.
+`CARGO_BUILD_FLAGS` accepts `cargo build` options only, not arguments after
+`--`; pass compiler options through `RUSTFLAGS` instead.
+
+On glibc Linux, voice mode needs no audio development package: miniaudio loads
+ALSA or PulseAudio at runtime. Static-musl CLI builds cannot load those audio
+libraries; the musl release and qualification scripts therefore use
+`CARGO_BUILD_FLAGS=--no-default-features` to build the terminal UI without
+voice mode. Explicit Cargo features are passed through unchanged; audio on
+musl is not qualified by these builds.
 
 `VIBE_SKIP_RUST_TUI=1` may be used by development-only checks that do not need
 the terminal binary, and by test-only vibe-acp bundles that skip the setup
 wizard (vibe-acp bundles the terminal binary for `--setup`). Public releases always build both native
 components. The source distribution bundles both Rust sources, so building from
 it needs Rust.
+
+### Python worker stacks on musl
+
+On musl-linked Linux Python (for example Alpine), Vibe configures future Python
+worker threads before app-server or ACP configuration and worker startup. The
+unset default is **1,048,576 bytes (1 MiB)**; an existing explicit Python stack
+policy at least that large is preserved. Other interpreters ignore this policy,
+including an invalid musl-only override.
+
+Set `VIBE_MUSL_THREAD_STACK_SIZE` in the launching process's environment, in
+ASCII decimal **bytes**, not `config.toml` or a CLI flag. Values loaded later
+from `$VIBE_HOME/.env` do not control this startup policy:
+
+```bash
+VIBE_MUSL_THREAD_STACK_SIZE=2097152 vibe -p "Describe this project"
+VIBE_MUSL_THREAD_STACK_SIZE=0 vibe-acp
+```
+
+A positive override is honored even when smaller than the default. It must be
+at least 32,768 bytes. Empty, signed, suffixed, malformed or too-small values,
+and values Python rejects when setting the policy, fail startup clearly on
+stderr. If Python rejects the default policy, startup also fails; set
+`VIBE_MUSL_THREAD_STACK_SIZE=0` to leave the existing policy unchanged. `0` opts
+out without resetting another caller's existing choice. Accepting a policy does
+not guarantee later thread allocation: very large accepted sizes or resource
+limits can still prevent workers from starting.
+
+The default was qualified against a real nested-schema MCP turn and a larger
+catalog, plus bounded recursive validation up to its structured recursion guard.
+It is not a guarantee for every schema or recursion depth; undersizing an
+explicit override can still crash. Stacks reserve virtual address space and
+commit physical pages as used, so physical-memory overhead varies. This only
+sizes future Python-created threads: it cannot resize existing or main threads,
+or independent Rust/V8 threads. The single-channel app-server executor remains
+capped at eight workers.
 
 ### Logging Configuration
 

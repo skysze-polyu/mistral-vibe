@@ -10,6 +10,7 @@ mod input;
 mod options;
 mod panel;
 mod selection;
+mod tenant_selection;
 mod theme_selection;
 mod welcome;
 
@@ -48,6 +49,8 @@ pub fn draw(app: &mut App, wizard: &mut OnboardingState, f: &mut Frame, area: Re
         .override_confirm_armed
         .then(|| wizard.override_confirm_domain.clone());
     let shell_key_override = wizard.context.shell_key_override.clone();
+    let oidc_active = wizard.context.uses_oidc(true);
+    let device_flow = wizard.context.uses_oidc_device_flow();
     let mut preview_box = None;
     match wizard.screen {
         Screen::Welcome => welcome::draw(wizard, f, area),
@@ -65,34 +68,53 @@ pub fn draw(app: &mut App, wizard: &mut OnboardingState, f: &mut Frame, area: Re
             None,
             None,
         ),
-        Screen::AuthMethod => options::draw(
-            app,
-            wizard,
-            f,
-            area,
-            auth_selected,
-            "Welcome to Mistral Vibe",
-            "Choose your sign in method",
-            Cow::Borrowed(&options::AUTH_OPTS),
-            &chat_frame,
-            None,
-            shell_key_override.as_deref(),
-        ),
-        Screen::SignInTarget => options::draw(
-            app,
-            wizard,
-            f,
-            area,
-            target_selected,
-            "Launch browser",
-            "Where do you sign in?",
-            Cow::Borrowed(&options::TARGET_OPTS),
-            &chat_frame,
-            override_warning.as_deref(),
-            shell_key_override.as_deref(),
-        ),
+        Screen::AuthMethod => {
+            let notice = shell_key_override.as_deref().map(|env_var| {
+                if oidc_active {
+                    options::shell_override_oidc_auth_notice(env_var)
+                } else {
+                    options::shell_override_notice(env_var)
+                }
+            });
+            options::draw(
+                app,
+                wizard,
+                f,
+                area,
+                auth_selected,
+                "Welcome to Mistral Vibe",
+                "Choose your sign in method",
+                Cow::Borrowed(options::auth_opts(device_flow)),
+                &chat_frame,
+                None,
+                notice.as_deref(),
+            );
+        }
+        Screen::SignInTarget => {
+            let notice = shell_key_override.as_deref().map(|env_var| {
+                if oidc_active {
+                    options::shell_override_oidc_target_notice(env_var)
+                } else {
+                    options::shell_override_notice(env_var)
+                }
+            });
+            options::draw(
+                app,
+                wizard,
+                f,
+                area,
+                target_selected,
+                options::sign_in_target_title(device_flow),
+                "Where do you sign in?",
+                Cow::Borrowed(options::target_opts(device_flow)),
+                &chat_frame,
+                override_warning.as_deref(),
+                notice.as_deref(),
+            );
+        }
         Screen::CustomDomain => custom_domain::draw(app, wizard, f, area, &chat_frame),
         Screen::BrowserSignIn => browser_sign_in::draw(app, wizard, f, area, &chat_frame),
+        Screen::TenantSelection => tenant_selection::draw(app, wizard, f, area, &chat_frame),
         Screen::ApiKey => api_key::draw(app, wizard, f, area, &chat_frame),
     }
     selection::finish(app, f, area, preview_box);

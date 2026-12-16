@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, suppress
-from copy import copy
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import lru_cache
@@ -10,7 +9,9 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+import threading
 import tomllib
+from typing import NamedTuple
 
 from vibe.core.paths import (
     AGENTS_MD_FILENAME,
@@ -20,6 +21,7 @@ from vibe.core.paths import (
 )
 from vibe.core.utils.file_lock import file_lock
 from vibe.observability.logging import logger
+from vibe.utils.io import FileSignature, file_signature
 from vibe.utils.toml_writer import dump_toml
 
 
@@ -226,30 +228,167 @@ def apply_workspace_trust_decision(
             raise ValueError(f"Unsupported trust decision: {decision}")
 
 
+class _Decisions(NamedTuple):
+    """The trust file's two lists and the file they were checked against, as one value."""
+
+    trusted: tuple[str, ...] = ()
+    untrusted: tuple[str, ...] = ()
+    # The file as these lists were last checked against it: read again only
+    # once it changes. ``None`` until a read succeeds or finds no trust file.
+    signature: FileSignature = None
+
+
+class _PersistedDecisions:
+    """The trust file's decisions, shared by a manager and its session copies.
+
+    A long-lived process serves many terminals: a decision another process
+    writes (Desktop, another CLI, an edit by hand) must reach it without a
+    restart, so ``refresh`` reads the file again when it changed.
+
+    ``value`` is replaced whole, in one assignment, and never edited in place.
+    Trust checks also run on other threads (``asyncio.to_thread``), so a check
+    reads ``value`` once and walks one version of the file: never a child
+    against the old lists and its parent against the new ones.
+
+    Every replacement built from the current ``value`` holds ``lock`` from
+    that read to the assignment: a check storing the file it read, the trust
+    prompt storing its answer. Neither then overwrites what the other just
+    stored. A plain read of ``value`` takes no lock.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.value = _Decisions()
+        # The file as a read last failed on it: warned about once.
+        self.unreadable: FileSignature = None
+        # Reentrant: ``_change`` holds it across its ``set``.
+        self.lock = threading.RLock()
+
+    def set(self, trusted: list[str], untrusted: list[str]) -> None:
+        """Hold *trusted* and *untrusted*, still checked against the same file."""
+        with self.lock:
+            self.value = _Decisions(
+                tuple(trusted), tuple(untrusted), self.value.signature
+            )
+
+    def load(self) -> None:
+        """Read the file, creating it empty when missing.
+
+        A file that cannot be read is left as it is, with no decision in
+        memory: it may hold the user's decisions, and writing over it would
+        lose them. One that is not a trust file is not read again until it
+        changes; one that could not be opened is tried again at the next
+        check (``refresh``).
+        """
+        current: FileSignature = None
+        try:
+            with ExitStack() as stack:
+                locked = _try_lock(stack, self.path)
+                if locked and not self.path.exists():
+                    _write_lists(self.path, [], [])
+                current = file_signature(self.path)
+                trusted, untrusted = _read_lists(self.path)
+        except TrustFileError as exc:
+            logger.warning("Ignoring the trust store: %s", exc)
+            self.value = _Decisions(signature=current)
+        except OSError as exc:
+            logger.warning("Ignoring the trust store: %s", exc)
+            self.value = _Decisions()
+        else:
+            self.value = _Decisions(tuple(trusted), tuple(untrusted), current)
+
+    def refresh(self) -> None:
+        """Read the file again when it changed since it was last checked.
+
+        A decision the file refused is kept until the file changes. A file
+        that changed but cannot be read leaves the decisions in memory as they
+        are: it may hold the user's own, and the prompt never forgets an
+        answer it could not save. One that is not a trust file is not read
+        again until it changes; one that could not be opened is tried again
+        at the next check.
+        """
+        # Held from the signature check to the assignment, so an answer the
+        # trust prompt stores meanwhile is neither overwritten nor stored
+        # under the signature of a file it was not merged with. It never
+        # waits on another process: the file read below takes no lock it
+        # would wait for.
+        with self.lock:
+            self._refresh()
+
+    def _refresh(self) -> None:
+        # Taken before the read: a write meanwhile is read at the next check.
+        current = file_signature(self.path)
+        if current == self.value.signature:
+            return
+        # A trust check never waits on another process's write: writers swap a
+        # whole file in, so a reader never sees half of one. On Windows, which
+        # refuses a swap while a reader holds the file open, the reader still
+        # takes the lock when it is free, and reads without it when it is not.
+        try:
+            with ExitStack() as stack:
+                if _READERS_KEEP_OUT_OF_SWAPS:
+                    _try_lock(stack, self.path, wait_seconds=0)
+                trusted, untrusted = _read_lists(self.path)
+        except TrustFileError as exc:
+            self.value = self.value._replace(signature=current)
+            logger.warning("Keeping the trust decisions in memory: %s", exc)
+            return
+        except OSError as exc:
+            if self.unreadable != current:
+                self.unreadable = current
+                logger.warning("Keeping the trust decisions in memory: %s", exc)
+            return
+        self.value = _Decisions(tuple(trusted), tuple(untrusted), current)
+
+
+class _HandedOverDecisions(_PersistedDecisions):
+    """Decisions handed over whole (``from_decisions``): the file is never
+    read again. Edits still write it through ``path`` (the trust prompt's
+    answer, ``edit``); only reading is off.
+    """
+
+    def __init__(self, path: Path, trusted: list[str], untrusted: list[str]) -> None:
+        super().__init__(path)
+        self.set(trusted, untrusted)
+
+    def load(self) -> None:
+        raise RuntimeError("Handed-over trust decisions never read the trust file")
+
+    def refresh(self) -> None:
+        pass
+
+
 class TrustedFoldersManager:
-    def __init__(self) -> None:
-        self._file_path = TRUSTED_FOLDERS_FILE.path
-        self._trusted: list[str] = []
-        self._untrusted: list[str] = []
+    def __init__(self, decisions: _PersistedDecisions | None = None) -> None:
+        """A manager answering from *decisions*, with no grant of its own; by
+        default, from the trust file, loaded now.
+        """
+        if decisions is None:
+            decisions = _PersistedDecisions(TRUSTED_FOLDERS_FILE.path)
+            decisions.load()
+        self._decisions = decisions
         self._session_trusted: list[str] = []
-        self._load()
 
     def for_session(self) -> TrustedFoldersManager:
         """Share persisted decisions without inheriting temporary grants."""
-        manager = copy(self)
-        manager._session_trusted = []
-        return manager
+        return type(self)(self._decisions)
 
     def persisted_decisions(self) -> dict[str, list[str]]:
         """What ``for_session`` keeps, for another process: ``from_decisions``."""
-        return {"trusted": list(self._trusted), "untrusted": list(self._untrusted)}
+        self._decisions.refresh()
+        decisions = self._decisions.value
+        return {
+            "trusted": list(decisions.trusted),
+            "untrusted": list(decisions.untrusted),
+        }
 
     @classmethod
     def read_file(cls) -> TrustedFoldersManager:
         """A manager of its own over the trust file as it is now, for editing it.
 
-        It shares nothing with the managers of running sessions, so its edits
-        reach the file but not their in-memory decisions. Unlike the first
+        It shares nothing with the managers of running sessions: its edits
+        reach them through the file, which they read again when it changed
+        before their next answer. Unlike the first
         load, an unreadable file raises ``OSError`` or ``TrustFileError``
         and is left as it is: it may be another process's write in progress.
         A missing file means no decisions.
@@ -259,15 +398,16 @@ class TrustedFoldersManager:
 
     @classmethod
     def from_decisions(cls, decisions: dict[str, list[str]]) -> TrustedFoldersManager:
-        """Answers as the manager ``persisted_decisions`` came from, without
-        reading or rewriting the trust file.
+        """Answers as the manager ``persisted_decisions`` came from: a trust
+        check never reads the trust file again. Edits still go through it:
+        ``add_trusted`` and ``add_untrusted`` merge the answer into it, and
+        ``edit`` and ``trust`` read and write it.
         """
-        manager = cls.__new__(cls)
-        manager._file_path = TRUSTED_FOLDERS_FILE.path
-        manager._trusted = list(decisions["trusted"])
-        manager._untrusted = list(decisions["untrusted"])
-        manager._session_trusted = []
-        return manager
+        return cls(
+            _HandedOverDecisions(
+                TRUSTED_FOLDERS_FILE.path, decisions["trusted"], decisions["untrusted"]
+            )
+        )
 
     def trust_for_session(self, path: Path) -> None:
         self._session_trusted.append(self._normalize_path(path))
@@ -289,25 +429,6 @@ class TrustedFoldersManager:
     def _normalize_path(self, path: Path) -> str:
         return str(path.expanduser().resolve())
 
-    def _load(self) -> None:
-        """Read the file, creating it empty when missing.
-
-        A file that cannot be read is left as it is, with no decision in
-        memory: it may hold the user's decisions, and writing over it would
-        lose them.
-        """
-        try:
-            with ExitStack() as stack:
-                locked = _try_lock(stack, self._file_path)
-                if locked and not self._file_path.exists():
-                    _write_lists(self._file_path, [], [])
-                trusted, untrusted = _read_lists(self._file_path)
-        except (OSError, TrustFileError) as exc:
-            logger.warning("Ignoring the trust store: %s", exc)
-            trusted, untrusted = [], []
-        self._trusted[:] = trusted
-        self._untrusted[:] = untrusted
-
     def _change(self, entry: str, trusted: bool) -> None:
         """The trust prompt's answer: in memory, then merged into the file as it is now.
 
@@ -317,14 +438,31 @@ class TrustedFoldersManager:
         decisions. Such a file or a failed write leaves the decision in
         memory only, as the trust prompt always did.
         """
-        _move(self._trusted, self._untrusted, entry, trusted)
+        self._hold(entry, trusted)
         try:
-            with _locked(self._file_path):
-                on_disk = _read_lists(self._file_path)
+            with _locked(self._decisions.path):
+                on_disk = _read_lists(self._decisions.path)
                 _move(*on_disk, entry, trusted)
-                _write_lists(self._file_path, *on_disk)
+                _write_lists(self._decisions.path, *on_disk)
         except (OSError, TrustFileError) as exc:
             logger.warning("Trust decision for %s not saved: %s", entry, exc)
+            # A check may have stored a changed file while this one saved,
+            # without the answer: hold it again over what it stored.
+            self._hold(entry, trusted)
+
+    def _hold(self, entry: str, trusted: bool) -> None:
+        """Put the answer for *entry* into the decisions held in memory, over
+        the file as it is now: held over an older version, a check would
+        read the newer one and drop the answer it could not save.
+        """
+        # A check on another thread may store the file it read: not between
+        # this read of the lists and the answer stored from them.
+        with self._decisions.lock:
+            self._decisions.refresh()
+            in_memory = self._decisions.value
+            lists = list(in_memory.trusted), list(in_memory.untrusted)
+            _move(*lists, entry, trusted)
+            self._decisions.set(*lists)
 
     def edit(self, entry: str, trusted: bool | None) -> bool:
         """Move or forget an entry the file stores, as it is now; false when it stores none.
@@ -336,14 +474,14 @@ class TrustedFoldersManager:
         Raises ``OSError`` or ``TrustFileError`` when the file cannot be read
         or written, leaving it as it was.
         """
-        with _locked(self._file_path):
-            on_disk = _read_lists(self._file_path)
+        with _locked(self._decisions.path):
+            on_disk = _read_lists(self._decisions.path)
             if entry not in on_disk[0] and entry not in on_disk[1]:
-                self._trusted[:], self._untrusted[:] = on_disk
+                self._decisions.set(*on_disk)
                 return False
             _move(*on_disk, entry, trusted)
-            _write_lists(self._file_path, *on_disk)
-        self._trusted[:], self._untrusted[:] = on_disk
+            _write_lists(self._decisions.path, *on_disk)
+        self._decisions.set(*on_disk)
         return True
 
     def trust(self, path: Path) -> None:
@@ -353,24 +491,26 @@ class TrustedFoldersManager:
         or written, leaving it as it was.
         """
         entry = self._normalize_path(path)
-        with _locked(self._file_path):
-            on_disk = _read_lists(self._file_path)
+        with _locked(self._decisions.path):
+            on_disk = _read_lists(self._decisions.path)
             _move(*on_disk, entry, True)
-            _write_lists(self._file_path, *on_disk)
-        self._trusted[:], self._untrusted[:] = on_disk
+            _write_lists(self._decisions.path, *on_disk)
+        self._decisions.set(*on_disk)
 
     def _closest_decision(
         self, path: Path, *, resolved: bool = False
     ) -> tuple[bool, Path] | None:
         """``(trusted, ancestor)`` for the closest decision, ``None`` if undecided."""
+        self._decisions.refresh()
+        decisions = self._decisions.value
         current = path if resolved else Path(self._normalize_path(path))
         if _resolved_in_scratch_dir(current):
             return False, current
         while True:
             s = str(current)
-            if s in self._trusted or s in self._session_trusted:
+            if s in decisions.trusted or s in self._session_trusted:
                 return True, current
-            if s in self._untrusted:
+            if s in decisions.untrusted:
                 return False, current
             if current.parent == current:
                 return None
@@ -389,6 +529,8 @@ class TrustedFoldersManager:
                 return None
 
     def trust_status(self, path: Path) -> WorkspaceTrustStatus:
+        self._decisions.refresh()
+        decisions = self._decisions.value
         current = Path(self._normalize_path(path))
         if _resolved_in_scratch_dir(current):
             return WorkspaceTrustStatus.UNTRUSTED
@@ -396,9 +538,9 @@ class TrustedFoldersManager:
             s = str(current)
             if s in self._session_trusted:
                 return WorkspaceTrustStatus.SESSION
-            if s in self._trusted:
+            if s in decisions.trusted:
                 return WorkspaceTrustStatus.TRUSTED
-            if s in self._untrusted:
+            if s in decisions.untrusted:
                 return WorkspaceTrustStatus.UNTRUSTED
             if current.parent == current:
                 return WorkspaceTrustStatus.UNTRUSTED
@@ -406,7 +548,8 @@ class TrustedFoldersManager:
 
     def is_explicitly_untrusted(self, path: Path) -> bool:
         """*path* literally in the untrusted list (no ancestor walk)."""
-        return self._normalize_path(path) in self._untrusted
+        self._decisions.refresh()
+        return self._normalize_path(path) in self._decisions.value.untrusted
 
     def find_trust_root(self, path: Path) -> Path | None:
         """Closest explicitly trusted ancestor; ``None`` if a closer untrust blocks."""
@@ -476,7 +619,9 @@ def _read_while_locked(path: Path) -> tuple[list[str], list[str]]:
         return _read_lists(path)
 
 
-def _try_lock(stack: ExitStack, path: Path) -> bool:
+def _try_lock(
+    stack: ExitStack, path: Path, *, wait_seconds: float | None = None
+) -> bool:
     """Hold the lock on *stack* for a reader; false when it cannot be taken.
 
     A reader only takes the lock to keep out of a writer's way, so one that
@@ -486,17 +631,19 @@ def _try_lock(stack: ExitStack, path: Path) -> bool:
     but nothing is lost. A failed read is the caller's error, never swallowed.
     """
     try:
-        stack.enter_context(_locked(path))
+        stack.enter_context(_locked(path, wait_seconds=wait_seconds))
     except OSError:
         return False
     return True
 
 
 _LOCK_WAIT_SECONDS = 5.0
+# Whether a reader holding the file open makes a writer's swap fail.
+_READERS_KEEP_OUT_OF_SWAPS = os.name == "nt"
 
 
 @contextmanager
-def _locked(path: Path) -> Iterator[None]:
+def _locked(path: Path, *, wait_seconds: float | None = None) -> Iterator[None]:
     """Hold the trust file's lock, a file beside it that is never removed.
 
     Every write holds it. Readers take it when they can (see ``_try_lock``),
@@ -508,7 +655,10 @@ def _locked(path: Path) -> Iterator[None]:
         try:
             stack.enter_context(
                 file_lock(
-                    target.with_name(f".{target.name}.lock"), timeout=_LOCK_WAIT_SECONDS
+                    target.with_name(f".{target.name}.lock"),
+                    timeout=_LOCK_WAIT_SECONDS
+                    if wait_seconds is None
+                    else wait_seconds,
                 )
             )
         except TimeoutError as exc:

@@ -37,6 +37,7 @@ const HINTS: &[Hint] = &[
     ("a", action::ARCHIVE),
     ("r", action::RENAME),
     (key::SPACE, action::FOLD),
+    ("u", action::READ_UNREAD),
     hints::CLOSE,
 ];
 /// The sessions column's keys with no folders column to go to.
@@ -48,6 +49,7 @@ const LIST_HINTS: &[Hint] = &[
     ("a", action::ARCHIVE),
     ("r", action::RENAME),
     (key::SPACE, action::FOLD),
+    ("u", action::READ_UNREAD),
     hints::CLOSE,
 ];
 const FOLDER_HINTS: &[Hint] = &[
@@ -132,6 +134,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     let view = &mut app.sessions_page.preview.view;
     view.area = Rect::default();
     view.entries.clear();
+    view.outlines.clear();
     view.selection = crate::selection::Region::default();
     if let Some(preview) = columns.preview {
         rule(f, Rect::new(preview.x - 1, body.y, 1, body.height));

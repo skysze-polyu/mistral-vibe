@@ -9,7 +9,8 @@ use tokio::time::timeout;
 use vibe_rs::server::{CliAuthMechanism, Client};
 use vibe_rs::setup::auth::browser_sign_in::SignInHandle;
 use vibe_rs::setup::auth::oidc;
-use vibe_rs::setup::auth::sign_in_flow::{SignInEvent, SignInStatus};
+use vibe_rs::setup::auth::rpc::OidcFlow;
+use vibe_rs::setup::auth::sign_in_flow::{SignInEvent, SignInStatus, StoredApiKeyRemoval};
 use vibe_rs::setup::wizard::{actions, screens, submit, Action, OnboardingState, Screen};
 
 use crate::onboarding_common::{fake_server, sandbox};
@@ -165,6 +166,8 @@ async fn completed_status_emits_credential_free_completion() {
             .unwrap(),
         Some(SignInEvent::OidcCompleted {
             cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
+            stored_api_key_removal: None,
+            shell_api_key_preserved: false,
         })
     ));
     drop(handle);
@@ -213,11 +216,12 @@ async fn complete_oidc_submits_choices_without_changing_the_gateway() {
         Action::CompleteOidc(Some(CliAuthMechanism::Oidc)),
     )
     .await;
-    assert!(matches!(close, Some(actions::Close::Completed { .. })));
+    assert!(matches!(close, Some(actions::Close::Completed(..))));
     let requests = fake_server::requests(&client).await;
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0]["method"], "setup/submit-choices");
-    assert_eq!(requests[0]["params"], expected);
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["method"], oidc::SETUP_OIDC_LIST_TENANTS);
+    assert_eq!(requests[1]["method"], "setup/submit-choices");
+    assert_eq!(requests[1]["params"], expected);
     assert_eq!(wizard.context, wizard.config);
     assert!(!wizard.open);
 }
@@ -356,6 +360,8 @@ fn server_device_early_failed() {
                 "status": "failed",
                 "authorizationUrl": null,
                 "detail": "OIDC issuer does not support the device authorization flow",
+                "errorType": "oidc_error",
+                "errorReason": "provider_error",
             }),
             _ => json!({}),
         })
@@ -409,6 +415,8 @@ async fn device_flow_completes_without_opening_browser() {
             .unwrap(),
         Some(SignInEvent::OidcCompleted {
             cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
+            stored_api_key_removal: None,
+            shell_api_key_preserved: false,
         })
     ));
     assert!(sandbox.recorded_opens().is_empty());
@@ -429,11 +437,17 @@ async fn device_flow_early_failure_emits_device_flow_started_and_retry_keeps_chr
         .await
         .unwrap()
     {
-        Some(SignInEvent::Failed { message }) => {
+        Some(SignInEvent::Failed {
+            message,
+            error_type,
+            error_reason,
+        }) => {
             assert_eq!(
                 message,
                 "OIDC issuer does not support the device authorization flow"
             );
+            assert_eq!(error_type.as_deref(), Some("oidc_error"));
+            assert_eq!(error_reason.as_deref(), Some("provider_error"));
         }
         other => panic!("expected Failed, got {other:?}"),
     }
@@ -554,9 +568,63 @@ async fn device_flow_auto_fallback_to_browser_emits_started_and_opens_url() {
             .unwrap(),
         Some(SignInEvent::OidcCompleted {
             cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
+            stored_api_key_removal: None,
+            shell_api_key_preserved: false,
         })
     ));
     assert_eq!(sandbox.recorded_opens().len(), 1);
+}
+
+#[test]
+#[ignore]
+fn server_poll_error_with_completed_cancel() {
+    fake_server::serve_scripted(|method, _| match method {
+        "setup/oidc-start" => Ok(json!({"attemptId": "race-err"})),
+        "setup/oidc-poll" => Err(json!({"code": -32602, "message": "poll timeout"})),
+        "setup/oidc-cancel" => Ok(json!({
+            "cliAuthMechanism": "oidc",
+            "storedApiKeyRemoval": "account_mismatch",
+        })),
+        _ => Ok(json!({})),
+    });
+}
+
+#[tokio::test]
+async fn poll_error_checks_cancel_for_late_completion_in_wizard_and_migration() {
+    let _sandbox = sandbox::sandbox();
+    let (client, _child) =
+        fake_server::spawn(&test_name!("server_poll_error_with_completed_cancel")).await;
+
+    // Wizard path (`oidc::spawn`) emits OidcCompleted instead of Failed.
+    let mut handle = oidc::spawn(client.clone());
+    assert!(matches!(
+        timeout(Duration::from_secs(2), handle.recv())
+            .await
+            .unwrap(),
+        Some(SignInEvent::OidcCompleted {
+            cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
+            stored_api_key_removal: Some(StoredApiKeyRemoval::AccountMismatch),
+            shell_api_key_preserved: false,
+        })
+    ));
+
+    // Migration path (`oidc::spawn_migration`) also emits OidcCompleted with removal info.
+    let (ui_tx, mut ui_rx) = tokio::sync::mpsc::channel(16);
+    let _cancel = oidc::spawn_migration(client.clone(), ui_tx, 9);
+    match timeout(Duration::from_secs(2), ui_rx.recv()).await.unwrap() {
+        Some(vibe_rs::ui_event::UiEvent::OidcMigration(event)) => {
+            assert_eq!(event.generation, 9);
+            assert!(matches!(
+                event.event,
+                SignInEvent::OidcCompleted {
+                    cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
+                    stored_api_key_removal: Some(StoredApiKeyRemoval::AccountMismatch),
+                    shell_api_key_preserved: false,
+                }
+            ));
+        }
+        _ => panic!("expected OidcMigration OidcCompleted event"),
+    }
 }
 
 #[tokio::test]
@@ -579,4 +647,65 @@ async fn start_with_flow_sends_explicit_override_and_omits_when_none() {
             json!({"method": "setup/oidc-start", "params": {"flow": "browser"}}),
         ]
     );
+}
+
+#[tokio::test]
+async fn start_and_retry_sign_in_set_initial_device_flow_only_for_oidc_device_target() {
+    let _sandbox = sandbox::sandbox();
+    let (client, _child) = fake_server::spawn(&test_name!("server_device_waiting")).await;
+
+    // Default Mistral target with server-resolved device flow enters device chrome immediately.
+    let mut wizard = OnboardingState {
+        open: true,
+        screen: Screen::BrowserSignIn,
+        ..Default::default()
+    };
+    wizard.context.oidc_enabled = true;
+    wizard.context.oidc_flow = Some(OidcFlow::Device);
+    wizard.context.provider.browser_auth_base_url = None;
+    wizard.context.provider.browser_auth_api_base_url = None;
+    let mut sign_in_rx = None;
+    assert!(actions::handle_onboarding_action(
+        &mut wizard,
+        &mut sign_in_rx,
+        &client,
+        Action::StartBrowserSignIn,
+    )
+    .await
+    .is_none());
+    assert!(wizard.browser_sign_in.device_flow);
+    if let Some(rx) = sign_in_rx.take() {
+        rx.abort();
+    }
+
+    // Switching to "Other" (custom domain) never enters device chrome on start or retry.
+    wizard.sign_in_target_selected = 1;
+    wizard.browser_sign_in.device_flow = true;
+    for action in [Action::StartBrowserSignIn, Action::RetrySignIn] {
+        assert!(
+            actions::handle_onboarding_action(&mut wizard, &mut sign_in_rx, &client, action)
+                .await
+                .is_none()
+        );
+        assert!(!wizard.browser_sign_in.device_flow);
+        if let Some(rx) = sign_in_rx.take() {
+            rx.abort();
+        }
+    }
+
+    // An admin-pinned console never runs OIDC, so device chrome stays off.
+    wizard.sign_in_target_selected = 0;
+    wizard.context.pinned_console_url = Some("https://console.acme.internal".into());
+    wizard.browser_sign_in.device_flow = true;
+    for action in [Action::StartBrowserSignIn, Action::RetrySignIn] {
+        assert!(
+            actions::handle_onboarding_action(&mut wizard, &mut sign_in_rx, &client, action)
+                .await
+                .is_none()
+        );
+        assert!(!wizard.browser_sign_in.device_flow);
+        if let Some(rx) = sign_in_rx.take() {
+            rx.abort();
+        }
+    }
 }

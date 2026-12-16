@@ -1,38 +1,28 @@
-//! The loading area: narrator, spinner, rail, inline notice, feedback bar, and optional user tip.
+//! The loading area: narrator, spinner, rail, inline notice, and feedback bar.
 
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::Frame;
 
-use super::{feedback_bar, loading, narrator, notice, rail, user_hint};
-use crate::app::{App, Status};
+use super::{feedback_bar, loading, narrator, notice, rail};
+use crate::app::App;
 
 /// The loading-area row, mounted on every screen that keeps it: narrator,
-/// spinner, rail, inline notice, feedback bar, and optional user tip.
-pub(crate) fn draw_loading_area(app: &mut App, f: &mut Frame, area: Rect, screen_height: u16) {
-    let tip_w = tip_width(app, area.width);
-    let tip_lines = user_hint::lines(app, tip_w, screen_height);
-    let tip_rows = tip_lines.len() as u16;
-    let tip_above = tip_rows > 0 && row1_occupied(app);
-    // Reuse the reserved top row above the loader; only a 2-row wrapped tip adds 1 row above.
-    let extra_top = if tip_above {
-        tip_rows
-            .saturating_sub(1)
-            .min(area.height.saturating_sub(2))
-    } else {
-        0
-    };
-    let [_, main_area] =
-        Layout::vertical([Constraint::Length(extra_top), Constraint::Fill(1)]).areas(area);
-    let tip_top_y = area.y;
+/// spinner, rail, inline notice and feedback bar.
+pub(crate) fn draw_loading_area(app: &mut App, f: &mut Frame, area: Rect) {
+    // The top row stays blank to set the status off the transcript; a squeezed area drops it first.
+    let pad = u16::from(area.height >= loading_height(app, area.width));
+    let [_, area] = Layout::vertical([Constraint::Length(pad), Constraint::Fill(1)]).areas(area);
     // A squeezed area keeps the loading row: the block only gets the rows beyond it.
-    let block = notice_block(app, main_area.width).min(main_area.height.saturating_sub(2));
+    let block = notice_block(app, area.width).min(area.height.saturating_sub(1));
     let [row_area, block_area] =
-        Layout::vertical([Constraint::Fill(1), Constraint::Length(block)]).areas(main_area);
-    let inline_tip = tip_rows > 0 && !tip_above;
-    let inline_height = tip_rows.min(row_area.height.saturating_sub(1));
-    // Beside a rail or inline tip, a one-row notice sits on the row above it instead of squeezing it.
-    let above_rail =
-        block == 0 && row_area.height > 1 && (!crate::rail::items(app).is_empty() || inline_tip);
+        Layout::vertical([Constraint::Fill(1), Constraint::Length(block)]).areas(area);
+    // Beside a status rail, a one-row notice takes its own row above instead of squeezing it.
+    let above_rail = block == 0 && notice_above_rail(app, area.width) && row_area.height > 1;
+    let [above_area, content_area] = Layout::vertical([
+        Constraint::Length(u16::from(above_rail)),
+        Constraint::Fill(1),
+    ])
+    .areas(row_area);
     let notice_width = match block > 0 || above_rail {
         true => 0,
         false => notice::width(app),
@@ -40,7 +30,7 @@ pub(crate) fn draw_loading_area(app: &mut App, f: &mut Frame, area: Rect, screen
     let feedback_width = feedback_bar::width(app);
     let narrator_width = narrator::width(app);
     let others = narrator_width + notice_width + feedback_width + u16::from(feedback_width > 0);
-    let rail_width = rail::width_beside(app, row_area.width, others);
+    let rail_width = rail::width_beside(app, content_area.width, others);
     // The narrator row is laid out before the loading spinner; zero width
     // while idle keeps the split identical to before.
     let loading_chunks = Layout::horizontal([
@@ -51,7 +41,7 @@ pub(crate) fn draw_loading_area(app: &mut App, f: &mut Frame, area: Rect, screen
         Constraint::Length(u16::from(feedback_width > 0)),
         Constraint::Length(feedback_width),
     ])
-    .split(row_area);
+    .split(content_area);
 
     narrator::draw(app, f, loading_chunks[0]);
     loading::draw(app, f, loading_chunks[1]);
@@ -60,63 +50,16 @@ pub(crate) fn draw_loading_area(app: &mut App, f: &mut Frame, area: Rect, screen
     if block > 0 {
         notice::draw(app, f, block_area, true);
     } else if above_rail {
-        let width = notice::width(app).min(row_area.width);
-        let y = if inline_tip {
-            row_area
-                .bottom()
-                .saturating_sub(inline_height + 1)
-                .max(row_area.y)
-        } else {
-            row_area.bottom() - 2
-        };
+        let width = notice::width(app).min(above_area.width);
         let row = Rect {
-            x: row_area.right() - width,
-            y,
+            x: above_area.right() - width,
             width,
-            height: 1,
+            ..above_area
         };
         notice::draw(app, f, row, false);
     } else {
         notice::draw(app, f, loading_chunks[3], false);
     }
-    if tip_above && area.height > 1 {
-        let tip_rect = Rect {
-            x: area.x,
-            y: tip_top_y,
-            width: tip_w,
-            height: tip_rows.min(area.height - 1),
-        };
-        user_hint::draw(app, f, tip_rect, tip_lines);
-    } else if inline_tip && inline_height > 0 {
-        let row = Rect {
-            y: row_area.bottom() - inline_height,
-            height: inline_height,
-            ..row_area
-        };
-        user_hint::draw(app, f, row, tip_lines);
-    }
-}
-
-/// Available columns for a tip: leaves room when a one-row notice shares the top row beside a rail.
-fn tip_width(app: &App, width: u16) -> u16 {
-    if row1_occupied(app) && !crate::rail::items(app).is_empty() && notice_block(app, width) == 0 {
-        let notice_w = notice::width(app);
-        if notice_w > 0 {
-            return width.saturating_sub(notice_w.min(width) + 2);
-        }
-    }
-    width
-}
-
-/// Whether row 1 of the loading area already holds a spinner, rail chips, or queue hints.
-fn row1_occupied(app: &App) -> bool {
-    matches!(
-        app.session.status,
-        Status::Starting | Status::Generating { .. }
-    ) || app.view.command_loading
-        || !crate::rail::items(app).is_empty()
-        || (crate::input::composer_reachable(app)
-            && crate::message_queue::mode_hints(app).is_some())
 }
 
 /// Rows of the wrapped-failure block under the loading row: 0 when the notice fits beside the narrator and feedback.
@@ -126,25 +69,25 @@ fn notice_block(app: &App, width: u16) -> u16 {
     notice::block_rows(app, width.saturating_sub(others), width)
 }
 
-/// Loading-area height: a 1-row tip reuses the reserved row; only a 2-row wrapped tip adds 1 row.
-pub(crate) fn loading_height(app: &App, width: u16, screen_height: u16) -> u16 {
-    let base = if app.view.transcript.is_empty() { 3 } else { 2 };
+/// Whether a visible one-row notice takes its own row above the loading row instead of squeezing the rail.
+fn notice_above_rail(app: &App, width: u16) -> bool {
+    notice_block(app, width) == 0 && notice::width(app) > 0 && crate::rail::has_status_items(app)
+}
+
+/// Loading-area height: a blank row over one row by default, plus rows for wrapping, a notice above the rail, or a failure block.
+pub(crate) fn loading_height(app: &App, width: u16) -> u16 {
     let line = loading_line_width(app, width);
     let rows = loading::failure::rows(app, width).max(loading::rows(app, line));
-    let tip_rows = user_hint::rows(app, tip_width(app, width), screen_height);
-    if tip_rows == 0 {
-        return base.max(rows.saturating_add(1)) + notice_block(app, width);
-    }
-    if row1_occupied(app) {
-        base.max(rows.saturating_add(1)) + notice_block(app, width) + tip_rows.saturating_sub(1)
-    } else {
-        base.max(rows.max(tip_rows).saturating_add(1)) + notice_block(app, width)
-    }
+    let above = u16::from(notice_above_rail(app, width));
+    rows.max(1)
+        .saturating_add(1)
+        .saturating_add(above)
+        .saturating_add(notice_block(app, width))
 }
 
 /// The loading line's share of the row once the narrator, rail, notice and feedback take theirs.
 fn loading_line_width(app: &App, width: u16) -> u16 {
-    let above_rail = !crate::rail::items(app).is_empty();
+    let above_rail = notice_above_rail(app, width);
     let notice = match notice_block(app, width) == 0 && !above_rail {
         true => notice::width(app),
         false => 0,

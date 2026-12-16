@@ -23,6 +23,7 @@ fn creation_rejects_both_a_conversation_seed_and_initial_history() {
             turn_index: Some(0),
             turn_id: None,
             source: ConversationSource::History,
+            instructions: None,
         }],
     };
     let initial_history = vec![Message::user_text("plain initial history")];
@@ -32,6 +33,7 @@ fn creation_rejects_both_a_conversation_seed_and_initial_history() {
         crate::core::testing::config(),
         initial_history,
         Some(seed),
+        None,
     );
 
     // Assert
@@ -50,6 +52,7 @@ fn large_conversation_seed() -> ConversationSeed {
         turn_index: Some(turn_index),
         turn_id: None,
         source: ConversationSource::History,
+        instructions: None,
     };
     ConversationSeed {
         messages: vec![
@@ -78,11 +81,13 @@ fn a_seed_its_model_cannot_carry_is_refused_at_creation() {
         crate::core::testing::config(),
         Vec::new(),
         Some(large_conversation_seed()),
+        None,
     );
     let refused = HarnessSession::create_with_conversation(
         small,
         Vec::new(),
         Some(large_conversation_seed()),
+        None,
     );
 
     // Assert
@@ -110,6 +115,7 @@ fn seed_past_small_model_threshold() -> ConversationSeed {
         turn_index: Some(0),
         turn_id: None,
         source: ConversationSource::History,
+        instructions: None,
     };
     ConversationSeed {
         messages: vec![
@@ -148,11 +154,13 @@ fn a_seed_its_compaction_model_cannot_compact_is_refused_by_its_own_field() {
         small_model_with_compaction_window(64_000),
         Vec::new(),
         Some(seed.clone()),
+        None,
     );
     let refused = HarnessSession::create_with_conversation(
         small_model_with_compaction_window(500),
         Vec::new(),
         Some(seed),
+        None,
     );
 
     // Assert

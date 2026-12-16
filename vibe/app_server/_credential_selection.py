@@ -17,6 +17,7 @@ setup action on that connection rebinds it.
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Literal, cast
 
 from vibe.app_server._connection_protocol import ClientInfo
@@ -39,8 +40,15 @@ from vibe.setup.auth._auth_mechanism import (
     resolve_cli_auth_mechanism,
 )
 from vibe.setup.auth._oidc_tenant import OidcTenantResolver
+from vibe.utils.keyring_reads import after_keyring_reads
 
 _CLI_ENTRYPOINTS = frozenset({"cli", "programmatic", "acp"})
+# How long a CLI connection's ``initialize`` waits for the keyring reads that
+# decide its mechanism. The CLI gives the server 30 s to start and answer
+# ``initialize`` (vibe-rs ``SPAWN_DEADLINE``, ``shared_server/elect.rs``), then
+# runs a private server: this leaves a cold start half of it. Past it, the
+# connection binds what a cold keyring answers.
+CLI_MECHANISM_WAIT_SECONDS = 15.0
 MISTRAL_API_KEY_ENV = "MISTRAL_API_KEY"
 
 
@@ -56,7 +64,12 @@ def uses_cli_oidc(
 ) -> bool:
     if not _is_cli(client) or not _is_mistral_env_var(api_key_env_var):
         return False
-    resolved = mechanism if mechanism is not None else effective_cli_auth_mechanism()
+    entrypoint = client.entrypoint if client is not None else None
+    resolved = (
+        mechanism
+        if mechanism is not None
+        else effective_cli_auth_mechanism(entrypoint=entrypoint)
+    )
     return resolved is AuthMechanism.OIDC
 
 
@@ -88,13 +101,14 @@ def select_platform_credentials(
         return CliOidcPlatformCredentialProvider(
             tenants, mechanism_source=mechanism_source
         )
-    # For a CLI connection bound to API-key mode, read API-key sources directly
-    # (``bypass_oidc=True``) so a rollout flag flip or another CLI's OIDC setup
-    # cannot hijack this connection. For a non-CLI connection, keep
-    # ``bypass_oidc=False`` so it never borrows the CLI session.
+    # Both CLI connections bound to API-key mode and non-CLI/non-Desktop
+    # connections read API-key sources directly (``bypass_oidc=True``) so
+    # CLI OIDC mode neither hijacks an API-key CLI connection nor blocks a
+    # non-CLI client from reading its own API key, while never touching the
+    # CLI OIDC session.
     return ApiKeyPlatformCredentialProvider(
         api_key_env_var,
-        bypass_oidc=_is_cli(client) and cli_mechanism is AuthMechanism.API_KEY,
+        bypass_oidc=not _is_cli(client) or cli_mechanism is AuthMechanism.API_KEY,
         mechanism_source=mechanism_source,
     )
 
@@ -131,6 +145,35 @@ def _is_cli(client: ClientInfo | None) -> bool:
     return client is not None and client.entrypoint in _CLI_ENTRYPOINTS
 
 
+def is_cli_connection(
+    client: ClientInfo | None, *, has_connection_credentials: bool = False
+) -> bool:
+    """Whether a connection is CLI-bound (a CLI entrypoint without
+    host-provided connection credentials).
+    """
+    return not has_connection_credentials and _is_cli(client)
+
+
+async def await_cli_mechanism_reads(
+    client: ClientInfo | None, *, has_connection_credentials: bool
+) -> None:
+    """Before a CLI connection binds its mechanism: await the keyring reads
+    deciding it that an app server's loop left to a thread
+    (``after_keyring_reads``), so a cold keyring never binds a guess for the
+    connection's lifetime; up to ``CLI_MECHANISM_WAIT_SECONDS``. Nothing for
+    any other connection.
+    """
+    if not is_cli_connection(
+        client, has_connection_credentials=has_connection_credentials
+    ):
+        return
+    entrypoint = client.entrypoint if client is not None else None
+    await after_keyring_reads(
+        partial(resolve_cli_auth_mechanism, entrypoint=entrypoint),
+        timeout=CLI_MECHANISM_WAIT_SECONDS,
+    )
+
+
 class ConnectionCredentialSelection:
     """One connection's ``PlatformCredentialFactory``.
 
@@ -163,12 +206,13 @@ class ConnectionCredentialSelection:
         self._tenants = tenants
         self._cli_mechanism: AuthMechanism | None = None
         self._cli_mechanism_source: AuthMechanismSource | None = None
-        if connection is None and _is_cli(client):
+        if is_cli_connection(client, has_connection_credentials=connection is not None):
             if cli_mechanism is not None:
                 self._cli_mechanism = cli_mechanism
                 self._cli_mechanism_source = cli_mechanism_source
             else:
-                resolved = resolve_cli_auth_mechanism()
+                entrypoint = client.entrypoint if client is not None else None
+                resolved = resolve_cli_auth_mechanism(entrypoint=entrypoint)
                 if (
                     resolved.mechanism is AuthMechanism.API_KEY
                     and read_persisted_auth_mechanism() is AuthMechanism.OIDC
@@ -208,7 +252,9 @@ class ConnectionCredentialSelection:
         connection's bound CLI mechanism, or ``None`` when this connection is
         not CLI-bound.
         """
-        if self._connection is not None or not _is_cli(self._client):
+        if not is_cli_connection(
+            self._client, has_connection_credentials=self._connection is not None
+        ):
             return None
         if (
             self._cli_mechanism is not mechanism
@@ -230,9 +276,16 @@ class ConnectionCredentialSelection:
         new bound CLI mechanism, or ``None`` when this connection is not
         CLI-bound.
         """
-        if self._connection is not None or not _is_cli(self._client):
+        if not is_cli_connection(
+            self._client, has_connection_credentials=self._connection is not None
+        ):
             return None
-        binding = resolved if resolved is not None else resolve_cli_auth_mechanism()
+        entrypoint = self._client.entrypoint if self._client is not None else None
+        binding = (
+            resolved
+            if resolved is not None
+            else resolve_cli_auth_mechanism(entrypoint=entrypoint)
+        )
         self._cli_mechanism = binding.mechanism
         self._cli_mechanism_source = binding.source
         self._cli_oidc = None
@@ -257,7 +310,10 @@ class ConnectionCredentialSelection:
             principal = self._cli_oidc.cached_principal()
             return {principal} if principal is not None else set()
         if self.uses_cli_oidc() or (
-            include_unbound and self._connection is None and _is_cli(self._client)
+            include_unbound
+            and is_cli_connection(
+                self._client, has_connection_credentials=self._connection is not None
+            )
         ):
             return CliOidcPlatformCredentialProvider(self._tenants).known_principals()
         return set()
@@ -303,6 +359,7 @@ __all__ = [
     "DesktopCredentialUnavailable",
     "ResolvedAuthMechanism",
     "cli_process_credentials",
+    "is_cli_connection",
     "select_platform_credentials",
     "uses_cli_oidc",
 ]

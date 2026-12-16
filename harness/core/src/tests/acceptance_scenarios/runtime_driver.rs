@@ -153,17 +153,31 @@ impl ExpectedTransition {
         self
     }
 
-    /// Adds the tool result from the command as an exact Observation.
-    pub(super) fn observe_tool_result(mut self, action: &Value, command: &Value) -> Self {
-        let turn_id = self.turn["turn_id"]
+    /// Adds the tool result from the command as an exact Observation, for a
+    /// tool that ran for `duration_ms`.
+    pub(super) fn observe_tool_result(
+        self,
+        action: &Value,
+        command: &Value,
+        duration_ms: u64,
+    ) -> Self {
+        let turn_id = self.turn_id();
+        let observation = tool_result_committed(turn_id, action, command["result"].clone());
+        self.observe(with_duration(observation, duration_ms))
+    }
+
+    /// Adds the tool result from the command as an exact Observation, for a
+    /// call that Core restored without the time it was sent.
+    pub(super) fn observe_untimed_tool_result(self, action: &Value, command: &Value) -> Self {
+        let turn_id = self.turn_id();
+        let observation = tool_result_committed(turn_id, action, command["result"].clone());
+        self.observe(observation)
+    }
+
+    fn turn_id(&self) -> &str {
+        self.turn["turn_id"]
             .as_str()
-            .expect("expected transition has a turn ID");
-        self.observations.push(tool_result_committed(
-            turn_id,
-            action,
-            command["result"].clone(),
-        ));
-        self
+            .expect("expected transition has a turn ID")
     }
 
     /// Adds the terminal top-level execution Observation for one tool result.
@@ -177,8 +191,29 @@ impl ExpectedTransition {
     }
 
     /// Adds the committed Action result followed by its terminal top-level execution.
-    pub(super) fn observe_completed_tool_result(self, action: &Value, command: &Value) -> Self {
-        self.observe_tool_result(action, command)
+    pub(super) fn observe_completed_tool_result(
+        self,
+        action: &Value,
+        command: &Value,
+        duration_ms: u64,
+    ) -> Self {
+        self.observe_tool_result(action, command, duration_ms)
+            .observe_tool_execution_finished(
+                action["call_id"]
+                    .as_str()
+                    .expect("tool Action has a call ID"),
+                command["result"].clone(),
+            )
+    }
+
+    /// Adds the committed result of a call that Core restored without the time
+    /// it was sent, followed by its terminal top-level execution.
+    pub(super) fn observe_untimed_completed_tool_result(
+        self,
+        action: &Value,
+        command: &Value,
+    ) -> Self {
+        self.observe_untimed_tool_result(action, command)
             .observe_tool_execution_finished(
                 action["call_id"]
                     .as_str()
@@ -329,6 +364,20 @@ impl SynchronousRuntime {
         }
     }
 
+    /// Creates Core with a starting Session usage, as a Runtime does when it
+    /// continues a Session whose earlier usage it kept.
+    pub(super) fn new_with_token_usage(config: HarnessConfig, token_usage: Value) -> Self {
+        let mut runtime = Self::new(config.clone());
+        runtime.session = HarnessSession::create_with_conversation(
+            config,
+            Vec::new(),
+            None,
+            Some(serde_json::from_value(token_usage).expect("token usage decodes")),
+        )
+        .expect("runtime session creates");
+        runtime
+    }
+
     pub(super) fn checkpoint_value(&self) -> Value {
         serde_json::to_value(self.session.checkpoint().expect("Core checkpoints"))
             .expect("Core checkpoint serializes")
@@ -355,6 +404,7 @@ impl SynchronousRuntime {
             config,
             Vec::new(),
             Some(serde_json::from_value(seed).expect("conversation seed decodes")),
+            None,
         )
         .expect("conversation imports");
         runtime
@@ -1046,7 +1096,7 @@ fn required_revision(update: &Value) -> u64 {
 }
 
 /// Matches stable JSON fields. Keeps array length and order exact.
-fn assert_json_subset(expected: &Value, actual: &Value) {
+pub(super) fn assert_json_subset(expected: &Value, actual: &Value) {
     match (expected, actual) {
         (Value::Object(expected), Value::Object(actual)) => {
             for (key, expected) in expected {

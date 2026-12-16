@@ -9,16 +9,17 @@ route's only steer how images reach it.
 The catalogue is asked once per process and endpoint, from the derivation's
 worker thread; a derivation on the event loop only reads what is cached, so it
 never waits on the network. A session saves the agent model's catalogue
-answer, so a reopen reuses it instead of asking again.
+answer, so a reopen reuses it; only its image limit is read again from the card.
 """
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import inspect
 import json
+import ssl
 from typing import TYPE_CHECKING, Any, Literal
 
 import httpx2
@@ -26,6 +27,9 @@ import httpx2
 from mistralai_vibe_local_harness.vibe import (
     LocalRuntimeAdapterConfig,
     adapter_capabilities,
+)
+from mistralai_vibe_local_harness.vibe._ssl import (
+    build_ssl_context as harness_ssl_context,
 )
 from mistralai_vibe_local_harness.vibe.completion_profile import (
     CATALOGUE_TIMEOUT_SECONDS,
@@ -81,7 +85,14 @@ from vibe.core.platform_auth._mistral import (
 from vibe.core.types import Backend
 from vibe.observability.logging import logger
 from vibe.utils.api_keys import resolve_api_key
-from vibe.utils.http import VibeAsyncHTTPClient, build_ssl_context, with_user_agent
+from vibe.utils.http import (
+    VibeAsyncHTTPClient,
+    client_certificate,
+    harness_client_certificate,
+    system_trust_store_enabled,
+    with_user_agent,
+)
+from vibe.utils.session_environment import session_variables
 
 if TYPE_CHECKING:
     from vibe.core.config import VibeConfigSchema
@@ -268,7 +279,9 @@ async def resolve_catalogue_credentials(
         )
         if principal is not None:
             endpoint = catalogue_endpoint(provider.api_base)
-            cred_key = credential_fingerprint(principal, provider.extra_headers)
+            cred_key = credential_fingerprint(
+                principal, provider.resolved_headers(session_variables())
+            )
             needed = [name for prov, name in active_models if prov == provider.name]
             if needed and all(
                 PROCESS_CATALOGUE_CACHE.peek(endpoint, name, cred_key) is not None
@@ -344,7 +357,8 @@ def provider_catalogue_fetcher(
 ) -> CatalogueFetcher:
     """The catalogue fetcher for ``provider``, with the credential its completions use."""
     selected = _mistral_platform_credentials(provider, credentials)
-    headers = with_user_agent(provider.extra_headers, provider.backend)
+    resolved_headers = provider.resolved_headers(session_variables())
+    headers = with_user_agent(resolved_headers, provider.backend)
     if selected is not None and not isinstance(
         selected, ApiKeyPlatformCredentialProvider
     ):
@@ -356,7 +370,7 @@ def provider_catalogue_fetcher(
         if identity is None and isinstance(selected, _PreResolvedCatalogueCredential):
             identity = selected.snapshot.revision
         credential_key = (
-            credential_fingerprint(identity, provider.extra_headers)
+            credential_fingerprint(identity, resolved_headers)
             if identity is not None
             else ""
         )
@@ -556,18 +570,18 @@ def compile_session_model_facts(
 
     ``saved`` is the answer a reopened session saved: it stands in for the
     catalogue when it is for the agent model at this provider's endpoint, so the
-    reopen neither asks again nor warns. Raises ``ModelFactsError`` for settings
-    no profile can hold, such as a context window too small to compact in.
+    reopen keeps its facts and does not warn. The image limit is the exception:
+    the reopen reads it from the card again, as a session start does. Raises
+    ``ModelFactsError`` for settings no profile can hold, such as a context
+    window too small to compact in.
     """
-    reused = _saved_lookup(provider, agent, saved, credentials=credentials)
-    # Each route's model once, less the agent's when its saved answer stands in.
-    models = tuple(
-        model
-        for model in dict.fromkeys((agent.name, compaction.name))
-        if reused is None or model != agent.name
-    )
+    # Each route's model once.
+    models = tuple(dict.fromkeys((agent.name, compaction.name)))
     catalogue = _catalogue_lookups(
         provider, models, fetch=True, credentials=credentials
+    )
+    reused = _saved_lookup(
+        provider, agent, saved, catalogue.get(agent.name), credentials=credentials
     )
     if reused is not None:
         catalogue = {**catalogue, agent.name: reused}
@@ -607,17 +621,29 @@ def _saved_lookup(
     provider: ProviderConfig,
     agent: ModelConfig,
     saved: CatalogueSnapshot | None,
+    current: CatalogueLookup | None,
     *,
     credentials: PlatformCredentialFactory | None = None,
 ) -> CatalogueLookup | None:
-    """``saved`` as a lookup, when it is for ``agent`` at this provider."""
+    """``saved`` as a lookup, when it is for ``agent`` at this provider, with the
+    image limit of ``current``, the card's answer now.
+
+    A limit the server lowered after the session saved its answer would refuse
+    every turn; with no answer now, the limit falls to the next layer, as at a
+    session start.
+    """
     if saved is None or saved.model != agent.name:
         return None
     if catalogue_fetcher_factory is None:
         return None
     if saved.endpoint != _catalogue_endpoint(provider, credentials=credentials):
         return None
-    return CatalogueLookup(saved.endpoint, saved.model, saved.entry)
+    max_images = None
+    if current is not None and current.entry is not None:
+        max_images = current.entry.max_images
+    return CatalogueLookup(
+        saved.endpoint, saved.model, replace(saved.entry, max_images=max_images)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -799,7 +825,7 @@ async def _fetch(
     if not ok:
         return {}
     try:
-        client = VibeAsyncHTTPClient(verify=build_ssl_context())
+        client = VibeAsyncHTTPClient(verify=_provider_ssl_context())
     except Exception as error:
         # The client builds its proxy transports from the environment's
         # settings, so it can fail before any request: a proxy it cannot
@@ -815,6 +841,20 @@ async def _fetch(
             *(lookup_catalogue(fetcher, model) for model in models)
         )
         return dict(zip(models, lookups, strict=True))
+
+
+def _provider_ssl_context() -> ssl.SSLContext:
+    """The TLS context the Harness Runtime's completions use for the provider.
+
+    The catalogue is on the provider's server, so it trusts what completions
+    trust: with the system trust store off, Vibe's own context keeps only
+    certifi and strict RFC 5280 checks (ADR 0015), and a server that
+    completions reach could then fail the lookup and lose its context window.
+    """
+    return harness_ssl_context(
+        use_system_trust_store=system_trust_store_enabled(),
+        client_certificate=harness_client_certificate(client_certificate()),
+    )
 
 
 def _catalogue_endpoint(
@@ -851,9 +891,11 @@ def _catalogue_credential(
         )
         if principal is None:
             return None
-        return credential_fingerprint(principal, provider.extra_headers)
+        return credential_fingerprint(
+            principal, provider.resolved_headers(session_variables())
+        )
     return credential_fingerprint(
-        _api_key_for(provider, selected), provider.extra_headers
+        _api_key_for(provider, selected), provider.resolved_headers(session_variables())
     )
 
 

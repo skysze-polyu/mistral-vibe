@@ -5,7 +5,7 @@ use std::sync::Arc;
 use super::actions::{notice, settle_refusal};
 use super::requests;
 use crate::app::{App, Severity};
-use crate::server::request_error::SESSION_BUSY_MESSAGE;
+use crate::server::request_error::SESSION_HELD_PREFIX;
 use crate::server::{Client, PublicSessionState};
 
 /// The archived title the notice quotes, at most this wide.
@@ -23,6 +23,12 @@ pub enum Event {
     Archived {
         id: String,
         answer: Result<Option<u64>, String>,
+    },
+    /// The answer to `u`: the session is now unread (`unseen`) or read.
+    Marked {
+        id: String,
+        unseen: bool,
+        answer: Result<(), String>,
     },
 }
 
@@ -48,7 +54,7 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: Event) {
             super::switch::failed(app);
             // A session another Vibe holds is a refusal to wait on, like the
             // local lease check, not a failure.
-            let severity = match message == SESSION_BUSY_MESSAGE {
+            let severity = match message.starts_with(SESSION_HELD_PREFIX) {
                 true => Severity::Warning,
                 false => Severity::Error,
             };
@@ -85,6 +91,24 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: Event) {
                 let text = format!("Archived {title}. Press . to see archived sessions.");
                 notice(app, Severity::Information, &text);
             }
+        }
+        Event::Marked { id, unseen, answer } => {
+            app.sessions_page.marking.remove(&id);
+            if let Err(message) = answer {
+                return notice(app, Severity::Error, &message);
+            }
+            // Opening the session since marked it read, and that later choice stands: the
+            // server may have applied the unread mark last, so say read again.
+            if app.session.session_id.as_deref() == Some(id.as_str()) {
+                if unseen {
+                    requests::mark_seen(app, client, id);
+                }
+            } else if let Some(session) = app.sessions_page.sessions.iter_mut().find(|s| s.id == id)
+            {
+                session.is_unseen = unseen;
+            }
+            super::relayout(app);
+            super::load::changed(app, client);
         }
         Event::Renamed {
             answer: Err(message),

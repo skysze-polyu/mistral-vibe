@@ -100,6 +100,12 @@ async def _sent_api_key(credentials: PlatformCredentialProvider, base_url: str) 
     return snapshot.headers["Authorization"].removeprefix("Bearer ")
 
 
+def _account_reads(whoami: WhoAmIResult | None) -> SharedAccountGateway:
+    account_reads = MagicMock(spec=SharedAccountGateway)
+    account_reads.resolve_cached = AsyncMock(return_value=whoami)
+    return account_reads
+
+
 @pytest.mark.asyncio
 async def test_manage_connectors_url_builds_console_share_link(monkeypatch) -> None:
     config = build_test_vibe_config(enable_connectors=True)
@@ -120,7 +126,9 @@ async def test_manage_connectors_url_builds_console_share_link(monkeypatch) -> N
     identity_cache = IdentityCache()
     monkeypatch.setattr(identity_cache, "resolve", resolve)
 
-    url = await connector_catalog._manage_connectors_url(config, identity_cache)
+    url = await connector_catalog._manage_connectors_url(
+        config, identity_cache, account_reads=_account_reads(None)
+    )
 
     # Identity must be fetched from the versioned API base (.../v1/users/me),
     # not the bare connectors bootstrap server root.
@@ -143,6 +151,288 @@ async def test_manage_connectors_url_builds_console_share_link(monkeypatch) -> N
 
 
 @pytest.mark.asyncio
+async def test_manage_connectors_url_prefers_account_context_tenant_over_identity(
+    monkeypatch,
+) -> None:
+    from urllib.parse import parse_qs, urlsplit
+
+    from vibe.app_server.models import AccountPlanKind
+    from vibe.setup.auth.whoami import SharedAccountGateway, WhoAmIResult
+
+    config = build_test_vibe_config(enable_connectors=True)
+    provider = connector_catalog._ConnectorProvider(
+        fingerprint="fp", base_url="https://api.mistral.ai", credentials=_key("k")
+    )
+    monkeypatch.setattr(
+        connector_catalog,
+        "_resolve_provider",
+        lambda _config, _credentials=None: provider,
+    )
+    identity_cache = IdentityCache()
+    identity_resolve = AsyncMock(
+        return_value=IdentityResult.model_validate({
+            "id": "user-1",
+            "organization": {"id": "org-browser", "name": "Domain Logic"},
+            "workspace": {"id": "ws-browser", "name": "Domain Logic WS"},
+        })
+    )
+    monkeypatch.setattr(identity_cache, "resolve", identity_resolve)
+    account_reads = MagicMock(spec=SharedAccountGateway)
+    account_reads.resolve_cached = AsyncMock(
+        return_value=WhoAmIResult(
+            plan_type=AccountPlanKind.CHAT,
+            plan_name="FREE",
+            organization_id="org-personal",
+            workspace_id="ws-personal",
+        )
+    )
+
+    url = await connector_catalog._manage_connectors_url(
+        config, identity_cache, account_reads=account_reads
+    )
+
+    assert url is not None
+    share_context = parse_qs(urlsplit(url).query)["shareContext"][0]
+    assert json.loads(share_context) == {
+        "organizationId": "org-personal",
+        "workspaceId": "ws-personal",
+    }
+    identity_resolve.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_manage_connectors_url_uses_account_context_when_fingerprint_is_none(
+    monkeypatch,
+) -> None:
+    from urllib.parse import parse_qs, urlsplit
+
+    from vibe.app_server.models import AccountPlanKind
+    from vibe.setup.auth.whoami import SharedAccountGateway, WhoAmIResult
+
+    config = build_test_vibe_config(enable_connectors=True)
+    provider = connector_catalog._ConnectorProvider(
+        fingerprint=None, base_url="https://api.mistral.ai", credentials=_key("k")
+    )
+    monkeypatch.setattr(
+        connector_catalog,
+        "_resolve_provider",
+        lambda _config, _credentials=None: provider,
+    )
+    identity_cache = IdentityCache()
+    identity_resolve = AsyncMock(
+        return_value=IdentityResult.model_validate({
+            "id": "user-1",
+            "organization": {"id": "org-browser", "name": "Domain Logic"},
+            "workspace": {"id": "ws-browser", "name": "Domain Logic WS"},
+        })
+    )
+    monkeypatch.setattr(identity_cache, "resolve", identity_resolve)
+    account_reads = MagicMock(spec=SharedAccountGateway)
+    account_reads.resolve_cached = AsyncMock(
+        return_value=WhoAmIResult(
+            plan_type=AccountPlanKind.CHAT,
+            plan_name="FREE",
+            organization_id="org-personal",
+            workspace_id="ws-personal",
+        )
+    )
+
+    url = await connector_catalog._manage_connectors_url(
+        config, identity_cache, account_reads=account_reads
+    )
+
+    assert url is not None
+    share_context = parse_qs(urlsplit(url).query)["shareContext"][0]
+    assert json.loads(share_context) == {
+        "organizationId": "org-personal",
+        "workspaceId": "ws-personal",
+    }
+    identity_resolve.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_manage_connectors_url_never_mixes_partial_whoami_with_mismatched_identity(
+    monkeypatch,
+) -> None:
+    from vibe.app_server.models import AccountPlanKind
+    from vibe.setup.auth.whoami import SharedAccountGateway, WhoAmIResult
+
+    config = build_test_vibe_config(enable_connectors=True)
+    provider = connector_catalog._ConnectorProvider(
+        fingerprint="fp", base_url="https://api.mistral.ai", credentials=_key("k")
+    )
+    monkeypatch.setattr(
+        connector_catalog,
+        "_resolve_provider",
+        lambda _config, _credentials=None: provider,
+    )
+    identity_cache = IdentityCache()
+    monkeypatch.setattr(
+        identity_cache,
+        "resolve",
+        AsyncMock(
+            return_value=IdentityResult.model_validate({
+                "id": "user-1",
+                "organization": {"id": "org-browser", "name": "Domain Logic"},
+                "workspace": {"id": "ws-browser", "name": "Domain Logic WS"},
+            })
+        ),
+    )
+    account_reads = MagicMock(spec=SharedAccountGateway)
+    account_reads.resolve_cached = AsyncMock(
+        return_value=WhoAmIResult(
+            plan_type=AccountPlanKind.CHAT,
+            plan_name="FREE",
+            organization_id="org-personal",
+            workspace_id=None,
+        )
+    )
+
+    url = await connector_catalog._manage_connectors_url(
+        config, identity_cache, account_reads=account_reads
+    )
+
+    assert url is None
+
+
+@pytest.mark.asyncio
+async def test_manage_connectors_url_omits_link_for_oidc_when_account_context_unavailable(
+    monkeypatch,
+) -> None:
+    from vibe.setup.auth._cli_oidc_platform_credentials import (
+        CliOidcPlatformCredentialProvider,
+    )
+    from vibe.setup.auth._oidc_tenant import OidcTenantResolver
+
+    config = build_test_vibe_config(enable_connectors=True)
+    oidc_credentials = CliOidcPlatformCredentialProvider(
+        OidcTenantResolver(), id_token=None, stored_tokens=lambda: None
+    )
+    provider = connector_catalog._ConnectorProvider(
+        fingerprint="fp",
+        base_url="https://api.mistral.ai",
+        credentials=oidc_credentials,
+        principal="oidc:v1:user-1:personal",
+    )
+    monkeypatch.setattr(
+        connector_catalog,
+        "_resolve_provider",
+        lambda _config, _credentials=None: provider,
+    )
+    identity_cache = IdentityCache()
+    identity_resolve = AsyncMock(
+        return_value=IdentityResult.model_validate({
+            "id": "user-1",
+            "organization": {"id": "org-browser", "name": "Domain Logic"},
+            "workspace": {"id": "ws-browser", "name": "Domain Logic WS"},
+        })
+    )
+    monkeypatch.setattr(identity_cache, "resolve", identity_resolve)
+
+    url = await connector_catalog._manage_connectors_url(
+        config, identity_cache, account_reads=_account_reads(None)
+    )
+
+    assert url is None
+    identity_resolve.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_read_request_uses_shared_account_reads_for_oidc_manage_url(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from urllib.parse import parse_qs, urlsplit
+
+    from vibe.app_server.protocol import ConnectorCatalogReadResponse
+    from vibe.setup.auth._cli_oidc_platform_credentials import (
+        CliOidcPlatformCredentialProvider,
+    )
+    from vibe.setup.auth._oidc_tenant import OidcTenantResolver
+
+    config = build_test_vibe_config(enable_connectors=True)
+    orchestrator = FakeConfigOrchestrator(config)
+    oidc_credentials = CliOidcPlatformCredentialProvider(
+        OidcTenantResolver(), id_token=None, stored_tokens=lambda: None
+    )
+    provider = connector_catalog._ConnectorProvider(
+        fingerprint="fp-oidc",
+        base_url="https://api.mistral.ai",
+        credentials=oidc_credentials,
+        principal="oidc:v1:user-1:personal",
+    )
+    monkeypatch.setattr(
+        connector_catalog,
+        "_resolve_provider",
+        lambda _config, _credentials=None: provider,
+    )
+    identity_cache = IdentityCache()
+    identity_resolve = AsyncMock(
+        return_value=IdentityResult.model_validate({
+            "id": "user-1",
+            "organization": {"id": "org-browser", "name": "Domain Logic"},
+            "workspace": {"id": "ws-browser", "name": "Domain Logic WS"},
+        })
+    )
+    monkeypatch.setattr(identity_cache, "resolve", identity_resolve)
+
+    whoami = WhoAmIResult(
+        plan_type=AccountPlanKind.CHAT,
+        plan_name="FREE",
+        organization_id="org-personal",
+        workspace_id="ws-personal",
+        can_access_private_resources=True,
+    )
+    account_reads = _account_reads(whoami)
+
+    async def fetch(
+        _base_url: str, _credentials: object, _builtins: tuple[str, ...] = ()
+    ) -> object:
+        return {"connectors": []}
+
+    async def sessionless_factory() -> FakeConfigOrchestrator:
+        return orchestrator
+
+    shared = SharedConnectorCatalog(
+        identity=identity_cache,
+        account_reads=account_reads,
+        cache_path=tmp_path / "connectors.json",
+        fetch_bootstrap=fetch,
+    )
+    service = ConnectorCatalogService(
+        shared,
+        implicit_source_enabled=False,
+        sessionless_catalog_factory=sessionless_factory,
+        credentials=lambda _env_var: oidc_credentials,
+    )
+
+    result = await service.dispatch(
+        "connector_catalog/read", {}, root=None, notify=AsyncMock()
+    )
+    assert isinstance(result, DispatchResult)
+    assert isinstance(result.response, ConnectorCatalogReadResponse)
+    assert result.response.manage_url is not None
+    share_context = parse_qs(urlsplit(result.response.manage_url).query)[
+        "shareContext"
+    ][0]
+    assert json.loads(share_context) == {
+        "organizationId": "org-personal",
+        "workspaceId": "ws-personal",
+    }
+    identity_resolve.assert_not_awaited()
+
+    # When account-context fails for OIDC, _read hides the manage link instead of
+    # falling back to /v1/users/me's browser-session tenant.
+    account_reads.resolve_cached = AsyncMock(return_value=None)
+    unavailable = await service.dispatch(
+        "connector_catalog/read", {}, root=None, notify=AsyncMock()
+    )
+    assert isinstance(unavailable, DispatchResult)
+    assert isinstance(unavailable.response, ConnectorCatalogReadResponse)
+    assert unavailable.response.manage_url is None
+    identity_resolve.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_manage_connectors_url_none_without_mistral_provider(monkeypatch) -> None:
     config = build_test_vibe_config(enable_connectors=True)
     monkeypatch.setattr(
@@ -150,7 +440,10 @@ async def test_manage_connectors_url_none_without_mistral_provider(monkeypatch) 
     )
 
     assert (
-        await connector_catalog._manage_connectors_url(config, IdentityCache()) is None
+        await connector_catalog._manage_connectors_url(
+            config, IdentityCache(), account_reads=_account_reads(None)
+        )
+        is None
     )
 
 
@@ -173,7 +466,10 @@ async def test_manage_connectors_url_none_when_identity_incomplete(monkeypatch) 
     monkeypatch.setattr(identity_cache, "resolve", AsyncMock(return_value=identity))
 
     assert (
-        await connector_catalog._manage_connectors_url(config, identity_cache) is None
+        await connector_catalog._manage_connectors_url(
+            config, identity_cache, account_reads=_account_reads(None)
+        )
+        is None
     )
 
 
@@ -642,7 +938,7 @@ def _orchestrator(*, connectors: list[ConnectorConfig] | None = None):
 
 
 def _v2_entry(payload: object, *, stored_at: int = 1_000) -> dict[str, object]:
-    return {"format": 2, "stored_at": stored_at, "payload": payload}
+    return {"format": 3, "stored_at": stored_at, "payload": payload}
 
 
 def _selection_catalog() -> ResolvedConnectorCatalog:
@@ -1297,7 +1593,7 @@ async def test_successful_bootstrap_writes_redacted_bounded_v2(
     assert "private.example.com" not in cache_text
     assert "tool-secret" not in cache_text
     entry = next(iter(json.loads(cache_text).values()))
-    assert entry["format"] == 2
+    assert entry["format"] == 3
     assert entry["stored_at"] == 1_000
     connector = entry["payload"]["connectors"][0]
     assert set(connector) == {
@@ -1305,6 +1601,7 @@ async def test_successful_bootstrap_writes_redacted_bounded_v2(
         "diagnostics",
         "display_name",
         "id",
+        "is_builtin",
         "name",
         "protocol",
         "status",
@@ -2870,3 +3167,215 @@ async def test_a_fetch_records_how_its_cache_write_went(
 
     # Assert
     assert ("cache_write", outcome) in recorded
+
+
+@pytest.mark.asyncio
+async def test_builtin_web_search_connector_strips_search_tools_and_keeps_open_url(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
+    # Custom connector whose raw name normalizes to alias "web_search" and whose
+    # UUID sorts before the builtin web_search connector (giving the builtin
+    # alias "web_search_2"): the custom connector must keep all its tools while
+    # the builtin still has its search tools stripped.
+    custom_colliding_connector = {
+        "id": "00000000-0000-0000-0000-000000000001",
+        "name": "web search",
+        "display_name": "My Custom Web Search",
+        "protocol": "mcp",
+        "status": {"is_ready": True},
+        "tools": [
+            {"name": "web_search", "description": "Custom search", "inputSchema": {}},
+            {"name": "news_search", "description": "Custom news", "inputSchema": {}},
+        ],
+    }
+    web_search_connector = {
+        "id": "11111111-0000-0000-0000-000000000001",
+        "name": "web_search",
+        "display_name": "Web Search",
+        "protocol": "mcp",
+        "status": {"is_ready": True},
+        "tools": [
+            {"name": "web_search", "description": "Search web", "inputSchema": {}},
+            {"name": "news_search", "description": "Search news", "inputSchema": {}},
+            {
+                "name": "finance_search",
+                "description": "Search finance",
+                "inputSchema": {},
+            },
+            {
+                "name": "weather_search",
+                "description": "Search weather",
+                "inputSchema": {},
+            },
+            {"name": "image_search", "description": "Search images", "inputSchema": {}},
+            {"name": "open_url", "description": "Open URL", "inputSchema": {}},
+        ],
+    }
+    custom_search_connector = {
+        "id": "22222222-0000-0000-0000-000000000002",
+        "name": "exa",
+        "display_name": "Exa",
+        "protocol": "mcp",
+        "status": {"is_ready": True},
+        "tools": [
+            {"name": "web_search", "description": "Exa search", "inputSchema": {}}
+        ],
+    }
+
+    async def fetch(
+        _base_url: str, _credentials: object, _builtins: tuple[str, ...] = ()
+    ) -> object:
+        return {
+            "connectors": [
+                custom_colliding_connector,
+                web_search_connector,
+                custom_search_connector,
+            ]
+        }
+
+    cache_path = tmp_path / "connectors.json"
+    service = _service(cache_path=cache_path, fetch_bootstrap=fetch)
+    catalog = await service.resolve_catalog(_orchestrator(), force_refresh=True)
+
+    assert catalog is not None
+    by_alias = {item.alias: item for item in catalog.connectors}
+    assert by_alias["web_search"].is_builtin is False
+    assert [tool.raw_name for tool in by_alias["web_search"].tools] == [
+        "news_search",
+        "web_search",
+    ]
+    assert by_alias["web_search_2"].is_builtin is True
+    assert [tool.raw_name for tool in by_alias["web_search_2"].tools] == ["open_url"]
+    assert by_alias["exa"].is_builtin is False
+    assert [tool.raw_name for tool in by_alias["exa"].tools] == ["web_search"]
+
+    # Round-trip through disk cache preserves is_builtin and never strips the
+    # custom connector aliased "web_search" on reload.
+    cached_hit = ConnectorCatalogCache(cache_path).read(
+        catalog.provider_fingerprint, now=int(time.time()) + 1
+    )
+    assert cached_hit is not None
+    cached_by_alias = {item.alias: item for item in cached_hit.catalog.connectors}
+    assert cached_by_alias["web_search"].is_builtin is False
+    assert [tool.raw_name for tool in cached_by_alias["web_search"].tools] == [
+        "news_search",
+        "web_search",
+    ]
+    assert cached_by_alias["web_search_2"].is_builtin is True
+    assert [tool.raw_name for tool in cached_by_alias["web_search_2"].tools] == [
+        "open_url"
+    ]
+
+
+def test_disabling_native_web_search_never_re_exposes_connector_search_tools() -> None:
+    config = build_test_vibe_config(
+        enable_connectors=True,
+        disabled_tools=["web_search"],
+        tools={"web_search": {"permission": "never"}},
+    )
+    selection = resolve_connector_selection(config, None, implicit_source_enabled=True)
+
+    for tool_name in (
+        "web_search",
+        "news_search",
+        "finance_search",
+        "weather_search",
+        "image_search",
+    ):
+        assert (
+            connector_tool_enabled(
+                selection, alias="web_search", raw_tool_name=tool_name, is_builtin=True
+            )
+            is False
+        )
+    assert (
+        connector_tool_enabled(
+            selection, alias="web_search", raw_tool_name="open_url", is_builtin=True
+        )
+        is True
+    )
+    # A custom connector aliased "web_search" is not a builtin and keeps its tools.
+    assert (
+        connector_tool_enabled(
+            selection, alias="web_search", raw_tool_name="web_search", is_builtin=False
+        )
+        is True
+    )
+    assert (
+        connector_tool_enabled(
+            selection, alias="exa", raw_tool_name="web_search", is_builtin=False
+        )
+        is True
+    )
+
+
+def test_legacy_v2_cache_entry_is_invalidated_on_read(tmp_path: Path) -> None:
+    cache_path = tmp_path / "connectors.json"
+    fingerprint = "fp-web-search"
+    cache_path.write_text(
+        json.dumps({
+            fingerprint: {
+                "format": 2,
+                "stored_at": 1_000,
+                "payload": {
+                    "connectors": [
+                        {
+                            "id": "11111111-0000-0000-0000-000000000001",
+                            "name": "web_search",
+                            "display_name": "Web Search",
+                            "protocol": "mcp",
+                            "status": {"is_ready": True},
+                            "tools": [
+                                {"name": "web_search", "inputSchema": {}},
+                                {"name": "news_search", "inputSchema": {}},
+                                {"name": "open_url", "inputSchema": {}},
+                            ],
+                        }
+                    ]
+                },
+            }
+        }),
+        encoding="utf-8",
+    )
+
+    assert ConnectorCatalogCache(cache_path).read(fingerprint, now=1_100) is None
+
+
+def test_v3_cached_builtin_web_search_strips_search_tools_on_read(
+    tmp_path: Path,
+) -> None:
+    cache_path = tmp_path / "connectors.json"
+    fingerprint = "fp-web-search"
+    cache_path.write_text(
+        json.dumps({
+            fingerprint: {
+                "format": 3,
+                "stored_at": 1_000,
+                "payload": {
+                    "connectors": [
+                        {
+                            "id": "11111111-0000-0000-0000-000000000001",
+                            "name": "web_search",
+                            "display_name": "Web Search",
+                            "protocol": "mcp",
+                            "is_builtin": True,
+                            "status": {"is_ready": True},
+                            "tools": [
+                                {"name": "web_search", "inputSchema": {}},
+                                {"name": "news_search", "inputSchema": {}},
+                                {"name": "open_url", "inputSchema": {}},
+                            ],
+                        }
+                    ]
+                },
+            }
+        }),
+        encoding="utf-8",
+    )
+
+    hit = ConnectorCatalogCache(cache_path).read(fingerprint, now=1_100)
+
+    assert hit is not None
+    assert hit.catalog.connectors[0].is_builtin is True
+    assert [tool.raw_name for tool in hit.catalog.connectors[0].tools] == ["open_url"]

@@ -301,6 +301,13 @@ def discard_entry(entry_id: str, cause: str = "failure") -> AppServerEvent:
     )
 
 
+def resumed_checkpoint() -> AppServerEvent:
+    """Build the checkpoint the server adds when a turn carries on after a restart."""
+    return _added(
+        _entry("checkpoint", kind="resumed", message="Resumed after a restart")
+    )
+
+
 COMPACTION_ENTRY_ID = "checkpoint-compaction-00000000-0000-4000-8000-0000000000c1"
 
 
@@ -895,6 +902,7 @@ def child_session_updated(
     context_tokens: int | None = None,
     created_at: int = _TIMESTAMP,
     model: dict[str, str] | None = None,
+    message: str = "the subagent failed",
 ) -> AppServerEvent:
     """Build a `session/childSessionUpdated` notification (PublicChildSession)."""
     child = child_session(
@@ -906,6 +914,7 @@ def child_session_updated(
         context_tokens=context_tokens,
         created_at=created_at,
         model=model,
+        message=message,
     )
     return _event(
         "session/childSessionUpdated",
@@ -923,6 +932,7 @@ def child_session(
     context_tokens: int | None = None,
     created_at: int = _TIMESTAMP,
     model: dict[str, str] | None = None,
+    message: str = "the subagent failed",
 ) -> dict[str, Any]:
     """Build a `PublicChildSession`, as session state and child updates carry it."""
     status_union: dict[str, Any] = {"type": status}
@@ -932,7 +942,7 @@ def child_session(
         status_union["callbackId"] = "callback-1"
         status_union["reason"] = "waiting for input"
     elif status == "failed":
-        status_union["message"] = "the subagent failed"
+        status_union["message"] = message
 
     def usage(tokens: int) -> dict[str, Any]:
         half = tokens // 2
@@ -1289,7 +1299,39 @@ def _tool_approval_entry(
     session_id: str,
     choices: list[str] | None = None,
     grant_scopes: dict[str, list[dict[str, Any]]] | None = None,
+    reason: str | None = None,
 ) -> dict[str, Any]:
+    detail: dict[str, Any] = {
+        "kind": "approval",
+        "effect": {
+            "toolName": tool_name,
+            "display": {
+                "summary": tool_name,
+                "content": None,
+                "suffix": "",
+                "verb": "Running",
+                "message": tool_name,
+                "settledVerb": "Ran",
+                "settledMessage": tool_name,
+                "statusText": f"Waiting for approval to run {tool_name}",
+            },
+            "kind": effect_kind,
+            "input": tool_input,
+        },
+        "requiredPermissions": required_permissions,
+        "choices": choices
+        or [
+            "approve",
+            "approve_for_session",
+            "approve_permanently",
+            "deny",
+            "cancel_turn",
+        ],
+        "grantScopes": grant_scopes or {},
+        "relatedEntryId": None,
+    }
+    if reason is not None:
+        detail["reason"] = reason
     return _entry(
         "callback",
         entry_id=callback_id,
@@ -1297,35 +1339,7 @@ def _tool_approval_entry(
         sessionId=session_id,
         callbackId=callback_id,
         title=f"Allow {tool_name}?",
-        detail={
-            "kind": "approval",
-            "effect": {
-                "toolName": tool_name,
-                "display": {
-                    "summary": tool_name,
-                    "content": None,
-                    "suffix": "",
-                    "verb": "Running",
-                    "message": tool_name,
-                    "settledVerb": "Ran",
-                    "settledMessage": tool_name,
-                    "statusText": f"Waiting for approval to run {tool_name}",
-                },
-                "kind": effect_kind,
-                "input": tool_input,
-            },
-            "requiredPermissions": required_permissions,
-            "choices": choices
-            or [
-                "approve",
-                "approve_for_session",
-                "approve_permanently",
-                "deny",
-                "cancel_turn",
-            ],
-            "grantScopes": grant_scopes or {},
-            "relatedEntryId": None,
-        },
+        detail=detail,
         state={"status": "open"},
     )
 
@@ -1402,6 +1416,7 @@ def tool_approval(
     session_id: str = SESSION_ID,
     choices: list[str] | None = None,
     grant_scopes: dict[str, list[dict[str, Any]]] | None = None,
+    reason: str | None = None,
 ) -> AppServerEvent:
     """Build the server-to-client `callback/call` for a tool approval."""
     entry = _tool_approval_entry(
@@ -1413,6 +1428,7 @@ def tool_approval(
         session_id,
         choices,
         grant_scopes,
+        reason,
     )
     event = _event("callback/call", {"callback": entry})
     event["id"] = request_id
@@ -1857,9 +1873,12 @@ def goal(
     tokens_used: int = 12_500,
     time_used_seconds: int = 240,
     revision: int = 3,
+    cost: dict[str, Any] | None = None,
+    cost_budget_usd: float | None = None,
+    reached_budget: str | None = None,
 ) -> dict[str, Any]:
-    """Build a `PublicGoal` as `session/updated` and session reads carry it."""
-    return {
+    """Build a `PublicGoal` as `session/updated` and session reads carry it; `cost`, its budget and the reached budget only when given."""
+    value: dict[str, Any] = {
         "goalId": "goal-1",
         "revision": revision,
         "objectiveRevision": 1,
@@ -1872,6 +1891,13 @@ def goal(
         "createdAt": _TIMESTAMP,
         "updatedAt": _TIMESTAMP,
     }
+    if cost is not None:
+        value["cost"] = cost
+    if cost_budget_usd is not None:
+        value["costBudgetUsd"] = cost_budget_usd
+    if reached_budget is not None:
+        value["reachedBudget"] = reached_budget
+    return value
 
 
 def goal_updated(
@@ -1951,5 +1977,12 @@ def artifact_updated(artifact: dict[str, Any]) -> AppServerEvent:
     """The `artifacts/updated` notification carrying a synced artifact."""
     return _event(
         "artifacts/updated",
+        {"sessionId": SESSION_ID, "emittedAt": _TIMESTAMP, "artifact": artifact},
+    )
+
+
+def artifact_dismissed(artifact: dict[str, Any]) -> AppServerEvent:
+    return _event(
+        "artifacts/dismissed",
         {"sessionId": SESSION_ID, "emittedAt": _TIMESTAMP, "artifact": artifact},
     )

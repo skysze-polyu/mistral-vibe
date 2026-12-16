@@ -11,8 +11,9 @@ use crate::app::App;
 use crate::question_app::{
     cancel, current_question, discard_other_edit, edit_other, handle_other_key, has_tabs,
     is_other_selected, is_within_grace_period, move_down, move_up, navigate_to_option,
-    next_question, other_caret_at, other_locked, other_option_idx, other_typing, paste_other,
-    prev_question, select, set_selected_option, submit_other, switch_question, toggle_focused,
+    next_question, on_other_row, other_caret_at, other_locked, other_option_idx, other_typing,
+    paste_other, prev_question, select, set_selected_option, submit_other, switch_question,
+    toggle_focused,
 };
 use crate::{selection, tab_bar};
 
@@ -82,14 +83,17 @@ pub fn handle_paste(app: &mut App, text: String) {
     paste_other(app, &text);
 }
 
-/// A press on a tab opens its question. A drag selects the box text (Textual
+/// A click on a tab opens its question. A drag selects the box text (Textual
 /// widgets are selectable); a click answers an option like Enter, ticking it in
 /// multi-select. The free-text row is Python's Input, which owns its mouse: no
 /// screen selection starts there, a click on its text moves the caret, and a
 /// click on its prefix toggles it in multi-select.
 pub fn handle_mouse(app: &mut App, client: &Arc<Client>, event: MouseEvent) {
-    if let Some(question_idx) = tab_bar::pressed(&app.question_app.tab_areas, &event) {
-        if question_idx != app.question_app.current_question_idx
+    if let Some(question_idx) = tab_bar::at(&app.question_app.tab_areas, &event) {
+        let click = event.kind == MouseEventKind::Up(MouseButton::Left)
+            && crate::mouse::clicked(app, (event.column, event.row));
+        if click
+            && question_idx != app.question_app.current_question_idx
             && question_idx < app.question_app.questions.len()
         {
             switch_question(app, question_idx);
@@ -119,10 +123,6 @@ pub fn handle_mouse(app: &mut App, client: &Arc<Client>, event: MouseEvent) {
         }
         app.question_app.other_cursor = offset;
     }
-}
-
-fn on_other_row(app: &App, at: (u16, u16)) -> bool {
-    other_option_idx(app).is_some_and(|idx| app.question_app.list.index_at(at) == Some(idx))
 }
 
 /// The free-text row's option prefix, left of the field's text.

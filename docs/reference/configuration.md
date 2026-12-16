@@ -19,7 +19,7 @@ The effective order is:
 3. `GrowthbookLayer`, materialized from remote or hydrated experiment
    assignments. It adds no models: the catalog lists them and recommends its
    own default; when it lists none (off, not fetched, or not served), the
-   built-in models (Mistral Large 4, then Mistral Medium 3.5) remain, unless
+   built-in model (Mistral Large 4) remains, unless
    `enable_builtin_models` is off: then only the `[[models]]` entries of the
    layers above remain, and with none the config fails validation with "No
    models are configured. Define at least one model under [[models]]." The
@@ -37,19 +37,25 @@ The effective order is:
    users GrowthBook reaches, and the client applies it, like an
    `allowed_models` the org's admin config sets: neither is access control,
    which only the server can enforce;
-4. the user TOML layer (`~/.vibe/config.toml`) when the `"user"` source is
-   enabled, followed by the project TOML layer (a discovered trusted
-   `.vibe/config.toml`) when the `"project"` source is enabled;
+4. when the `"user"` source is enabled, the read-only user config fragments
+   layer (`~/.vibe/config.d/*.toml`) followed by the user TOML layer
+   (`~/.vibe/config.toml`), followed by the project TOML layer (a discovered
+   trusted `.vibe/config.toml`) when the `"project"` source is enabled;
 5. `VIBE_*` environment values;
 6. session/runtime overrides;
 7. the active agent layer (`AgentProfileLayer`, named `agent-profile`);
 8. the active approval policy layer (an `AgentProfileLayer` named
-   `approval-policy`); and
-9. the enforced admin layer (`AdminConfigLayer`), which shadows every layer
-   below it.
+   `approval-policy`);
+9. the enforced local managed layer (`LocalManagedConfigLayer`, named
+   `managed-toml`), read-only from the MDM-deployed `managed_config.toml` in
+   the platform managed directory. The managed files must be readable by every
+   user (e.g. `644`): one Vibe cannot read is ignored and reported as a
+   session config issue; and
+10. the enforced admin layer (`AdminConfigLayer`), which shadows every layer
+    below it.
 
 `AgentProfileLayer` ships as a statically installed empty slot positioned just
-below the admin layer. `AgentManager` owns it and the approval policy layer it
+below the managed and admin layers. `AgentManager` owns it and the approval policy layer it
 inserts right above it: it fills both for the initial agent and policy and, on
 a switch of either, replaces both in place, then rebuilds the orchestrator once
 (`rebuild`, a `run_sync` bridge over `build`). The policy outranks the agent,
@@ -88,6 +94,20 @@ opt-out. The rule applies to every agent profile, the user's own included.
 The environment and the org admin config still decide above the project
 config; an agent profile's `false` wins over the environment, as any profile
 value does.
+
+The fragments layer lets a user split a large user config (providers and
+models, tool rules, MCP servers) into several files. It merges every
+`config.d/*.toml` in file-name order with the same per-field strategies, so a
+later file behaves exactly like a higher layer. It sits above GrowthBook, so a
+fragment value overrides an experiment assignment like any user TOML value, and
+below `config.toml`, so settings persisted by Vibe still take effect and a
+sparse `config.toml` entry can refine a model a fragment defines. The layer is
+never a write target and config migrations never rewrite fragment files: the
+layer applies them to each file it loads, before the merge, on every read (some
+exist so the data validates at all) and logs a warning once per fragment
+content. Settings Vibe does not use are checked file by file, so a warning
+names the fragment (`your config.d/models.toml`).
+Fragments are user-scope only: a project `config.d/` is not discovered.
 
 The default write target is selected from the installed layers:
 
@@ -209,9 +229,11 @@ TOML.
 
 ## Settings Vibe does not use
 
-`VibeConfigSchema.check_layer_keys` checks the keys of the user TOML, a
-supplied user config, the trusted project TOML and the active agent profile
-against the schema (`vibe.core.config._setting_keys`). It reports:
+`VibeConfigSchema.check_layer_keys` checks the keys of the user TOML, each user
+`config.d` fragment, a supplied user config, the trusted project TOML and the
+active agent profile against the schema (`vibe.core.config._setting_keys`). A
+layer read from several files hands each one over on its own
+(`ConfigLayer.key_check_documents`). It reports:
 
 - a key that is not a setting, with the closest setting name when there is one;
 - a retired setting, such as `include_model_info`; and
@@ -230,7 +252,7 @@ stderr and the export by `vibe -p`, and returned in `validation_warnings` by
 `config/read`. With `strict_config = true` in a config file, or
 `VIBE_STRICT_CONFIG=1`, the config is refused with `UnusedConfigKeysError`
 instead. Clients receive `invalid_params` with data `{"kind": "configuration"}`
-for a session start, a session read, and a picker read without a session
+for a session start, a session read, and a read without a session
 (`config/read`, `agents/list`, `skills/list`). `VIBE_STRICT_CONFIG` takes a boolean,
 such as `1`, `true`, `yes` or `on` to refuse and `0`, `false`, `no` or `off` to
 warn; any other non-empty value is refused, because the environment layer would
@@ -292,15 +314,18 @@ layer targets rather than infer them from a redacted view.
 
 ### Provenance and locked settings
 
-The environment and admin layers outrank every persistent write target and
-cannot be written through the config API. A value either one sets is
+The environment, managed (`managed-toml`) and admin layers outrank every
+persistent write target and cannot be written through the config API. A value
+any of them sets is
 **locked** for writes to a layer below it: the write is persisted, but the
 session keeps running the higher layer's value.
 
 - `config/fields/read` returns each field's `origin` (the layer its value comes
-  from) and `locked` (the origin is the environment or admin layer above the
-  default write target). Older servers send neither; clients treat a missing
-  `locked` as writable.
+  from) and `locked` (the origin is the environment, managed or admin layer
+  above the default write target). Older servers send neither; clients treat a missing
+  `locked` as writable. The CLI's `/config` opens a field the admin or managed config
+  sets read-only: its editor shows the layers, the enforcing one on top, and
+  says the administrator sets it.
 - `config/write` keeps a shadowed write and lists it in `shadowed`
   (`{path, origin}` per top-level field), so a client can say why the value it
   wrote does not run. Only whole top-level fields are checked. The session's
@@ -322,13 +347,28 @@ every session open in the process re-reads its config files, applies the
 change when idle or at its next turn boundary, and announces it with
 `runtime/updated`.
 
+### Session-less pull request defaults
+
+`config/pr_automations/read` and `config/pr_automations/update` serve the same
+kind of settings screen for `pr_auto_fix_new_prs`, `pr_auto_merge_new_prs` and
+`pr_archive_on_merge_new_prs`, read from the user config with no project
+config: `{available, autoFix: {enabled, origin, locked}, autoMerge: {...},
+archiveOnMerge: {...}}`.
+`available` says a Vibe Desktop session opened now offers PR auto-fix
+(`enable_pr_monitoring` and `experimental_enable_pr_auto_fix`). An update
+writes only the defaults it names, or answers `rejected`
+while the environment or the org admin config decides one of them; once
+written, open sessions re-read their config as for usage telemetry.
+
 ### Config change notifications
 
 A connection that calls `config/subscribe` receives `config/changed` (no
 params) when the config a session opened now would run may have changed: the
 process's held org admin config changed (refreshed every 10 minutes, or
 adopted from another process), its model catalog changed (a plan upgrade can
-unlock models), or a session-less settings update landed. The client re-reads
+unlock models), a session-less settings update landed, or a connection stored
+or cleared a credential (`setup/store-credential`, an OIDC sign-in or
+sign-out). The client re-reads
 what it shows. It is opt-in, so clients that reject unknown notifications are
 unaffected. An attached session keeps reporting its own config with
 `runtime/updated`.

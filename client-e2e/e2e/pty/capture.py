@@ -162,6 +162,8 @@ class Frames:
     """The terminal title once startup and each settled step finished."""
     resume_reports: tuple[ResumeReport, ...] = ()
     """Decoded OSC 7577 program-resume reports emitted during the run."""
+    exit_output: str = ""
+    """What an exiting client printed after its last step, escapes included."""
 
 
 def capture(
@@ -188,12 +190,14 @@ def capture(
         client.settle()
         snapshots = [] if startup_label is None else [client.snapshot(startup_label)]
         titles = [client.terminal.title]
+        exit_output = ""
         for index, step in enumerate(spec.steps):
             client.release(step_fd, releases[index] if index < len(releases) else 0)
             if spec.exit_after_last_step and index == len(spec.steps) - 1:
                 _write_all(fd, step.encode())
                 drained = _wait_for_exit(pid, fd, spec.failsafe, spec.exit_responses)
                 client.resume.feed(drained)
+                exit_output = drained.decode(errors="replace")
                 continue
             resize = spec.resizes[index] if index < len(spec.resizes) else None
             if resize is None:
@@ -211,6 +215,7 @@ def capture(
             client.snapshot("final"),
             tuple(titles),
             tuple(client.resume.reports),
+            exit_output,
         )
     finally:
         _terminate(pid, fd)
@@ -338,12 +343,19 @@ def _read(fd: int, failsafe: float) -> bytes:
 def _answer_terminal_queries(
     fd: int, buffered: bytearray, responses: tuple[tuple[bytes, bytes], ...]
 ) -> None:
-    for query, response in responses:
-        if not query:
-            continue
-        while (query_index := buffered.find(query)) != -1:
-            del buffered[query_index : query_index + len(query)]
-            _write_all(fd, response)
+    # A DA1 reply is a barrier: answer any earlier queries in wire order first.
+    while True:
+        matches = (
+            (index, query, response)
+            for query, response in responses
+            if query and (index := buffered.find(query)) >= 0
+        )
+        match = min(matches, default=None)
+        if match is None:
+            return
+        index, query, response = match
+        del buffered[index : index + len(query)]
+        _write_all(fd, response)
 
 
 def _wait_for_exit(

@@ -1,5 +1,5 @@
-"""A session whose channel closes mid-turn keeps running, and a later resume
-on any channel of the process attaches to it.
+"""A session whose channel closes during a turn or manual compaction keeps
+running, and a later resume on any channel of the process attaches to it.
 """
 
 from __future__ import annotations
@@ -7,15 +7,19 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
+from datetime import UTC, datetime
 import fcntl
 import json
 from pathlib import Path
+import threading
 import time
 import tomllib
 from types import SimpleNamespace
 from typing import Any, cast
+from uuid import uuid4
 
+from git import Repo
 import httpx
 import pytest
 import pytest_asyncio
@@ -28,10 +32,15 @@ from tests.constants import (
     MISTRAL_BASE_URL,
 )
 from tests.stubs.mistral_responses import mistral_sse_payload
+from vibe.app_server._channel_host import ChannelHost
+from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._unified_harness_backend_adapter import (
     UnifiedHarnessBackendAdapter,
 )
+from vibe.app_server._worktree_session import SessionWorktrees
+from vibe.app_server.client import AppServerClient
 from vibe.app_server.models import RunningSessionStatus
+from vibe.app_server.protocol import ServerRequest
 from vibe.app_server.stdio import serve_stdio
 from vibe.app_server.transport import (
     JsonRpcTransport,
@@ -39,6 +48,9 @@ from vibe.app_server.transport import (
     memory_transport_pair,
 )
 from vibe.core.config.vibe_schema import VibeConfigSchema
+from vibe.core.git.worktree import ManagedWorktree, WorktreeRepository
+from vibe.core.git.worktree.record import WorktreeRecoveryRecord
+from vibe.core.trusted_folders import trusted_folders_manager
 
 _WAIT_S = 5
 
@@ -388,6 +400,253 @@ async def test_a_turn_keeps_running_after_its_channel_closes(
     await multiplex.wait_for_method("2", "turn/completed")
 
 
+@asynccontextmanager
+async def _park_while_compacting(
+    multiplex: _Multiplex, model: respx.Route, session: dict[str, str]
+) -> AsyncIterator[tuple[dict[str, Any], asyncio.Event]]:
+    """Close channel 1 with the summary blocked until the test releases it."""
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def summary(_request: httpx.Request) -> httpx.Response:
+        started.set()
+        await release.wait()
+        return _sse("<summary>Saved context</summary>")
+
+    calls_before_compact = model.call_count
+    model.mock(side_effect=summary)
+    request = asyncio.create_task(multiplex.call("1", "session/compact", session))
+    try:
+        added = await multiplex.wait_for(
+            "1",
+            "compaction start",
+            lambda frame: (
+                frame is not None
+                and frame.get("method") == "history/entryAdded"
+                and frame["params"]["entry"].get("kind") == "compaction"
+            ),
+        )
+        assert added is not None
+        running = added["params"]["entry"]
+        assert running["generationStatus"] == "in_progress"
+        await asyncio.wait_for(started.wait(), timeout=_WAIT_S)
+        await _close(multiplex, "1")
+        yield running, release
+        assert model.call_count == calls_before_compact + 1  # No second summarizer.
+    finally:
+        release.set()
+        request.cancel()
+        await asyncio.gather(request, return_exceptions=True)
+
+
+@asynccontextmanager
+async def _resume_while_compacting(
+    multiplex: _Multiplex, model: respx.Route, session: dict[str, str]
+) -> AsyncIterator[dict[str, Any]]:
+    async with _park_while_compacting(multiplex, model, session) as (running, release):
+        checkpoint = running["id"]
+        await multiplex.initialize("2")
+        resumed = await multiplex.request("2", "session/resume", session)
+        assert [
+            entry
+            for entry in resumed["state"]["history"]
+            if entry.get("kind") == "compaction"
+        ] == [running]
+        yield resumed["state"]
+        release.set()
+        await multiplex.wait_for(
+            "2",
+            "compaction outcome",
+            lambda frame: (
+                frame is not None
+                and frame.get("method") == "history/entryUpdated"
+                and frame["params"]["entryId"] == checkpoint
+            ),
+        )
+        read = await multiplex.request(
+            "2", "session/read", session | {"history": {"limit": 5}}
+        )
+        assert [
+            (entry["generationStatus"], entry["message"])
+            for entry in read["state"]["history"]
+            if entry["id"] == checkpoint
+        ] == [("completed", "Context compacted")]
+
+
+async def _completed_turn(multiplex: _Multiplex, model: respx.Route) -> dict[str, str]:
+    await multiplex.initialize("1")
+    opened = await multiplex.request("1", "session/start", {})
+    session = {"sessionId": opened["state"]["session"]["id"]}
+    model.mock(return_value=_sse("Hello"))
+    await multiplex.request(
+        "1", "turn/start", session | {"message": [{"type": "text", "text": "hi"}]}
+    )
+    await multiplex.wait_for_method("1", "turn/completed")
+    return session
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("session_api", [True, False], ids=["session_api", "direct"])
+async def test_manual_compaction_survives_its_desktop_channel(
+    multiplex: _Multiplex,
+    model: respx.Route,
+    monkeypatch: pytest.MonkeyPatch,
+    session_api: bool,
+) -> None:
+    monkeypatch.setenv(
+        "VIBE_EXPERIMENTAL_LOCAL_RUNTIME_SESSION_API", str(session_api).lower()
+    )
+    session = await _completed_turn(multiplex, model)
+    async with _resume_while_compacting(multiplex, model, session) as resumed:
+        assert resumed["session"]["id"] == session["sessionId"]
+
+
+@pytest.mark.asyncio
+async def test_attaching_with_an_attachments_folder_does_not_wait_for_compaction(
+    multiplex: _Multiplex,
+    model: respx.Route,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        VibeConfigSchema, "get_vision_fallback_model", lambda _self: None
+    )
+    session = await _completed_turn(multiplex, model)
+    attachments = tmp_path_factory.mktemp("attachments")
+    image = attachments / "pasted.png"
+    image.write_bytes(_PNG)
+    async with _park_while_compacting(multiplex, model, session) as (running, release):
+        await multiplex.initialize("2")
+        resumed = await multiplex.request(
+            "2",
+            "session/resume",
+            session | {"agentConfig": {"workspaceRoots": [str(attachments)]}},
+        )
+        assert running in resumed["state"]["history"]
+        release.set()
+        await multiplex.wait_for(
+            "2",
+            "completed compaction checkpoint",
+            lambda frame: (
+                frame is not None
+                and frame.get("method") == "history/entryUpdated"
+                and frame["params"]["entryId"] == running["id"]
+                and any(
+                    patch["path"] == "/generationStatus"
+                    and patch.get("value") == "completed"
+                    for patch in frame["params"]["patch"]
+                )
+            ),
+        )
+
+    content = {"type": "image", "uri": image.as_uri(), "mediaType": "image/png"}
+    params = session | {"entries": [{"role": "user", "content": [content]}]}
+    model.mock(return_value=_sse("Received"))
+    # The checkpoint update can arrive before the detached summary releases
+    # the queue. Retry only an explicit busy refusal, never an accepted image.
+    async with asyncio.timeout(_WAIT_S):
+        while True:
+            queued = await multiplex.call("2", "session/turn/enqueue", params)
+            if "error" not in queued:
+                break
+            assert queued["error"]["code"] == "conflict", queued
+            await asyncio.sleep(0.01)
+    assert queued["result"]["queueItemId"]
+
+
+@pytest.mark.asyncio
+async def test_parked_compaction_refuses_delete_then_releases_its_lease(
+    multiplex: _Multiplex, model: respx.Route, tmp_path: Path
+) -> None:
+    session = await _completed_turn(multiplex, model)
+    lease = _lease(tmp_path, session["sessionId"])
+    async with _park_while_compacting(multiplex, model, session) as (running, release):
+        await multiplex.initialize("2")
+        refused = await multiplex.call("2", "session/delete", session)
+        assert refused["error"]["code"] == "conflict", refused
+        assert _held(lease)
+
+        # No channel reattaches until the parked job has finished and closed.
+        release.set()
+        await _released(lease)
+        resumed = await multiplex.request("2", "session/resume", session)
+        assert [
+            (entry["id"], entry["generationStatus"], entry["message"])
+            for entry in resumed["state"]["history"]
+            if entry.get("kind") == "compaction"
+        ] == [(running["id"], "completed", "Context compacted")]
+
+
+@pytest.mark.asyncio
+async def test_parking_a_compacting_session_abandons_its_channels_queue_edit(
+    multiplex: _Multiplex, model: respx.Route
+) -> None:
+    session = {"sessionId": await _start_waiting_on_a_question(multiplex, "1")}
+    turn = await multiplex.wait_for_method("1", "turn/started")
+    queued = await multiplex.request(
+        "1",
+        "session/turn/enqueue",
+        session
+        | {
+            "entries": [
+                {"role": "user", "content": [{"type": "text", "text": "keep me"}]}
+            ]
+        },
+    )
+    await multiplex.request(
+        "1",
+        "turn/interrupt",
+        session | {"expectedTurnId": turn["params"]["turn"]["id"]},
+    )
+    await multiplex.wait_for_method("1", "turn/completed")
+    edit = session | {"queueItemId": queued["queueItemId"]}
+    await multiplex.request(
+        "1", "session/turn/queue/edit/start", edit | {"editId": str(uuid4())}
+    )
+
+    original = (await multiplex.request("1", "session/turn/queue/read", session))[
+        "queue"
+    ]
+    assert original["editing"] == {"queueItemId": queued["queueItemId"]}
+    assert [item["id"] for item in original["items"]] == [queued["queueItemId"]]
+
+    async with _resume_while_compacting(multiplex, model, session) as resumed:
+        queue = resumed["turnQueue"]
+        assert queue.get("editing") is None
+        assert queue["paused"] is True
+        assert queue["items"] == original["items"]
+
+    settled = await multiplex.request("2", "session/turn/queue/read", session)
+    assert settled["queue"] == queue
+    await multiplex.request(
+        "2", "session/turn/queue/edit/start", edit | {"editId": str(uuid4())}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_a_parked_session_waiting_on_a_question_is_listed_as_blocked_on_it(
+    multiplex: _Multiplex,
+) -> None:
+    # Prepare: channel 1's turn waits on the user, and is parked as the
+    # channel closes (as a turn an earlier launch left is resumed).
+    session_id = await _start_waiting_on_a_question(multiplex, "1")
+    await _close(multiplex, "1")
+
+    # Do: channel 2 lists the sessions, then opens this one.
+    await multiplex.initialize("2")
+    listed = await multiplex.request("2", "session/list", {})
+    resumed = await multiplex.request("2", "session/resume", {"sessionId": session_id})
+
+    # Assert: the listing shows the wait on the question, as the open does.
+    [row] = [session for session in listed["items"] if session["id"] == session_id]
+    assert row["status"]["type"] == "blocked"
+    assert row["status"]["reason"] == "user_input"
+    assert row["status"] == resumed["state"]["session"]["status"]
+    call = await multiplex.wait_for_method("2", "callback/call")
+    await _answer_yes(multiplex, "2", session_id, call)
+    await multiplex.wait_for_method("2", "turn/completed")
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("model")
 async def test_an_idle_session_still_stops_when_its_channel_closes(
@@ -403,6 +662,70 @@ async def test_an_idle_session_still_stops_when_its_channel_closes(
 
     # Assert: its lease is released, as before.
     assert not _held(_lease(tmp_path, session_id))
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model", "persistent_sessions")
+async def test_a_shared_server_stops_the_turn_of_a_client_that_disconnects(
+    tmp_path: Path,
+) -> None:
+    """ADR 0023: until background sessions exist, a client gone mid-turn has
+    its session stopped as ``session/stop`` would, never parked.
+    """
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    services = ProcessServices.create()
+    try:
+        async with ChannelHost(
+            services,
+            additional_builtin_plugin_roots=(),
+            transport_kind="local_socket",
+            park_on_client_loss=False,
+        ) as host:
+            client_side, server_side = memory_transport_pair()
+
+            async def serve() -> None:
+                await host.serve(server_side, channel_id="1")
+
+            client = AppServerClient(client_side, run_peer=serve)
+            # Prepare: the client's turn waits on the user.
+            await client.request(
+                "initialize",
+                {
+                    "clientInfo": {"name": "shared-test", "version": "1"},
+                    "capabilities": {"callbackKinds": ["user_input"]},
+                },
+            )
+            await client.notify("initialized", {})
+            started = await client.request(
+                "session/start",
+                {"agentConfig": {"enabledTools": ["ask_user_question"]}},
+            )
+            session_id = started["state"]["session"]["id"]
+            await client.request(
+                "turn/start",
+                {
+                    "sessionId": session_id,
+                    "message": [{"type": "text", "text": "ask me"}],
+                },
+            )
+            async with asyncio.timeout(_WAIT_S):
+                async for message in client.incoming():
+                    if isinstance(message, ServerRequest):
+                        assert message.method == "callback/call"
+                        params = cast(dict[str, Any], message.params)
+                        callback = params["callback"]["callbackId"]
+                        await client.respond(message.id, {"callbackId": callback})
+                        break
+
+            # Do: the client goes without session/stop.
+            await client_side.close()
+
+            # Assert: the session stopped; nothing keeps it running.
+            await _released(_lease(tmp_path, session_id))
+            assert services.open_sessions.parked_sessions() == {}
+            await client.close()
+    finally:
+        await services.close()
 
 
 @pytest.mark.asyncio
@@ -1780,12 +2103,18 @@ def peer_model(respx_mock: respx.MockRouter) -> _PeerModel:
     return _PeerModel(respx_mock.post(f"{MISTRAL_BASE_URL}{CHAT_COMPLETIONS_PATH}"))
 
 
-async def _stored_session(multiplex: _Multiplex, channel: str) -> str:
+async def _stored_session(
+    multiplex: _Multiplex, channel: str, cwd: Path | None = None
+) -> str:
     """An idle session of alice's with one turn, closed: only its store holds it."""
     await multiplex.initialize(
         channel, account="alice", lends="alice-token", session_peers=True
     )
-    started = await multiplex.request(channel, "session/start", {"agentConfig": {}})
+    started = await multiplex.request(
+        channel,
+        "session/start",
+        {"agentConfig": {} if cwd is None else {"cwd": str(cwd)}},
+    )
     session_id = started["state"]["session"]["id"]
     await multiplex.request(
         channel,
@@ -1797,7 +2126,7 @@ async def _stored_session(multiplex: _Multiplex, channel: str) -> str:
     return session_id
 
 
-async def _parked_sender(multiplex: _Multiplex) -> str:
+async def _parked_sender(multiplex: _Multiplex, cwd: Path | None = None) -> str:
     """Alice's catalogue channel 1 lends; her chat on channel 2 starts the
     orchestrating turn, then closes, as on a restart that resumed the turn
     with no client: the turn carries on parked.
@@ -1807,7 +2136,14 @@ async def _parked_sender(multiplex: _Multiplex) -> str:
     )
     await multiplex.initialize("2", account="alice", lends=None, session_peers=True)
     started = await multiplex.request(
-        "2", "session/start", {"agentConfig": {"approvalPolicy": "auto-approve"}}
+        "2",
+        "session/start",
+        {
+            "agentConfig": {
+                "approvalPolicy": "auto-approve",
+                **({} if cwd is None else {"cwd": str(cwd)}),
+            }
+        },
     )
     session_id = started["state"]["session"]["id"]
     await multiplex.request(
@@ -1932,28 +2268,611 @@ async def test_a_parked_turn_starts_a_turn_in_a_closed_session(
     _no_client_peer_requests(multiplex)
 
 
+def _git_project(tmp_path: Path) -> Path:
+    project = tmp_path / "project"
+    project.mkdir()
+    repo = Repo.init(project, initial_branch="main")
+    repo.config_writer().set_value("user", "name", "Tester").release()
+    repo.config_writer().set_value("user", "email", "t@example.com").release()
+    (project / "file.txt").write_text("hello\n")
+    repo.index.add(["file.txt"])
+    repo.index.commit("initial")
+    return project
+
+
+def _earlier_worktree(tmp_path: Path, session_id: str) -> Path:
+    """A managed worktree the stored session entered once and moved on from."""
+    project = _git_project(tmp_path)
+    with WorktreeRepository.open(
+        project, trust_store=trusted_folders_manager.for_session()
+    ) as worktrees:
+        prepared = worktrees.prepare("earlier-checkout")
+    if prepared.pending_hold is not None:
+        prepared.pending_hold.release()
+    managed = ManagedWorktree.at(prepared.path)
+    assert managed is not None
+    managed.claim.finish_starting()
+    meta = tmp_path / "sessions" / "unified" / session_id / "meta.json"
+    data = json.loads(meta.read_text(encoding="utf-8"))
+    data["worktrees"] = [
+        {
+            "id": str(uuid4()),
+            "session_id": session_id,
+            "path": str(prepared.path),
+            "branch": prepared.branch,
+            "repo_root": str(project),
+            "discovered_at": "2026-12-09T15:50:47.048782+00:00",
+        }
+    ]
+    meta.write_text(json.dumps(data), encoding="utf-8")
+    return prepared.path
+
+
 @pytest.mark.asyncio
-@pytest.mark.timeout(90)
-async def test_a_send_waits_for_a_target_slower_to_open_than_twenty_seconds(
+@pytest.mark.timeout(60)
+@pytest.mark.usefixtures("short_credential_wait")
+@pytest.mark.parametrize("delivery", ["queue", "start_turn"])
+async def test_a_message_reaches_a_session_whose_earlier_worktree_is_being_removed(
+    multiplex: _Multiplex, peer_model: _PeerModel, tmp_path: Path, delivery: str
+) -> None:
+    """*Prepare*: A stored session that once entered a second worktree, which a
+        cleanup is removing right now.
+    *Do*: Another session sends it a message.
+    *Assert*: Delivered: a worktree the session has left never refuses a message.
+    """
+    # Prepare
+    target = await _stored_session(multiplex, "3")
+    await _released(_lease(tmp_path, target), timeout_s=15)
+    earlier = _earlier_worktree(tmp_path, target)
+    claim = ManagedWorktree.at(earlier)
+    assert claim is not None
+    peer_model.calls = [
+        {
+            "name": "send_to_session",
+            "arguments": {"session_id": target, "message": "Go", "delivery": delivery},
+        }
+    ]
+
+    # Do
+    with claim.claim.removing() as acquired:
+        assert acquired
+        await _parked_sender(multiplex)
+        [sent] = await _tool_results(peer_model, 1)
+
+    # Assert
+    assert sent.get("session_id") == target, sent
+    assert sent.get("queued") is (delivery == "queue"), sent
+    assert "stored" not in sent, sent
+    await _released(_lease(tmp_path, target), timeout_s=15)
+    assert "Go" in _history_texts(await _stored_state(multiplex, "4", target))
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+@pytest.mark.usefixtures("short_credential_wait")
+@pytest.mark.parametrize("delivery", ["queue", "start_turn"])
+async def test_a_message_to_an_archived_or_unknown_session_names_the_reason(
+    multiplex: _Multiplex, peer_model: _PeerModel, tmp_path: Path, delivery: str
+) -> None:
+    # Prepare
+    target = await _stored_session(multiplex, "3")
+    await _released(_lease(tmp_path, target), timeout_s=15)
+    await multiplex.initialize("4", account="alice", lends=None)
+    await multiplex.request(
+        "4", "session/archive", {"sessionId": target, "archived": True}
+    )
+    peer_model.calls = [
+        {
+            "name": "send_to_session",
+            "arguments": {"session_id": target, "message": "Go", "delivery": delivery},
+        },
+        *(
+            {
+                "name": "send_to_session",
+                "arguments": {
+                    "session_id": name,
+                    "message": "Go",
+                    "delivery": delivery,
+                },
+            }
+            for name in (
+                "00000000-0000-4000-8000-000000000000",
+                "00000000",
+                "lechat://code/00000000-0000-4000-8000-000000000000",
+            )
+        ),
+    ]
+
+    # Do
+    await _parked_sender(multiplex)
+    archived, *unknown = await _tool_results(peer_model, 4)
+
+    # Assert
+    assert archived["result"]["error"]["details"] == {"reason": "session_archived"}
+    assert [u["result"]["error"]["details"] for u in unknown] == [
+        {"reason": "session_not_found"}
+    ] * 3
+
+
+async def _stored_session_in_a_worktree(
+    multiplex: _Multiplex, tmp_path: Path
+) -> tuple[Path, str, Path]:
+    """A stored session that ran one turn in a worktree of a new project: the
+    project, the session and the worktree.
+    """
+    project = _git_project(tmp_path)
+    await multiplex.initialize(
+        "3", account="alice", lends="alice-token", session_peers=True
+    )
+    started = await multiplex.request(
+        "3",
+        "session/start",
+        {
+            "agentConfig": {
+                "cwd": str(project),
+                "worktree": {"kind": "create", "name": "wt", "branch": "vibe/wt"},
+            }
+        },
+    )
+    target = started["state"]["session"]["id"]
+    cwd = project
+    for _ in range(400):
+        read = await multiplex.request("3", "session/read", {"sessionId": target})
+        cwd = Path(read["state"]["session"]["cwd"])
+        if cwd != project:
+            break
+        await asyncio.sleep(0.1)
+    assert cwd != project
+    await multiplex.request(
+        "3",
+        "turn/start",
+        {"sessionId": target, "message": [{"type": "text", "text": "hello"}]},
+    )
+    await multiplex.wait_for_method("3", "turn/completed")
+    await _close(multiplex, "3")
+    await _released(_lease(tmp_path, target), timeout_s=15)
+    return project, target, cwd
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(120)
+@pytest.mark.usefixtures("short_credential_wait")
+async def test_a_message_reaches_a_session_whose_worktree_removal_starts_as_it_opens(
     multiplex: _Multiplex,
     peer_model: _PeerModel,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Prepare: the target takes 21 s to open, as a large session does.
-    from vibe.app_server._unified_harness_backend_adapter import (
-        UnifiedHarnessBackendHostAdapter,
+    """*Prepare*: A stored session in its own worktree; a removal of it starts
+        right after the open checked that none was running.
+    *Do*: Another session sends it a message.
+    *Assert*: Delivered: the open waits for the removal and goes on.
+    """
+    # Prepare
+    project, target, cwd = await _stored_session_in_a_worktree(multiplex, tmp_path)
+    managed = ManagedWorktree.at(cwd)
+    assert managed is not None
+    removals: list[Any] = []
+    restore = SessionWorktrees.restore
+
+    async def restore_then_start_removing(self: Any, *args: Any, **kwargs: Any) -> Any:
+        restored = await restore(self, *args, **kwargs)
+        if not removals:
+            removal = managed.claim.removing()
+            assert removal.__enter__()
+            removals.append(removal)
+            threading.Timer(0.5, lambda: removal.__exit__(None, None, None)).start()
+        return restored
+
+    monkeypatch.setattr(SessionWorktrees, "restore", restore_then_start_removing)
+    peer_model.calls = [
+        {
+            "name": "send_to_session",
+            "arguments": {"session_id": target, "message": "Go", "delivery": "queue"},
+        }
+    ]
+
+    # Do
+    await _parked_sender(multiplex, project)
+    [sent] = await _tool_results(peer_model, 1)
+
+    # Assert
+    assert sent.get("session_id") == target, sent
+    assert sent.get("queued") is True, sent
+    assert "stored" not in sent, sent
+
+
+def _unrestorable(project: Path, cwd: Path) -> str:
+    """The worktree is gone and its snapshot is missing, so opening the
+    session fails; returns the commit the snapshot is to point at, to repair.
+    """
+    managed = ManagedWorktree.at(cwd)
+    assert managed is not None
+    record = managed.claim.read()
+    assert record is not None and record.base_commit is not None
+    managed.claim.write_recovery(
+        WorktreeRecoveryRecord(
+            name=record.name,
+            branch=record.branch,
+            repo_root=record.repo_root,
+            base_commit=record.base_commit,
+            snapshot_ref="refs/vibe/reaped/missing",
+            removed_at=datetime.now(UTC),
+        )
     )
+    managed.claim.delete()
+    Repo(project).git.worktree("remove", "--force", str(cwd))
+    return record.base_commit
+
+
+def _stored_messages(tmp_path: Path, session_id: str) -> list[Any]:
+    inbox = tmp_path / "sessions" / "unified" / session_id / "inbox.json"
+    return json.loads(inbox.read_text(encoding="utf-8")) if inbox.exists() else []
+
+
+def _store_inbox(meta: Path, messages: list[Any]) -> None:
+    (meta.parent / "inbox.json").write_text(json.dumps(messages), encoding="utf-8")
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(120)
+@pytest.mark.usefixtures("short_credential_wait")
+@pytest.mark.parametrize("delivery", ["queue", "start_turn"])
+async def test_a_message_to_a_session_that_cannot_be_opened_is_queued_at_its_next_open(
+    multiplex: _Multiplex, peer_model: _PeerModel, tmp_path: Path, delivery: str
+) -> None:
+    """*Prepare*: A stored session whose worktree is gone and cannot be
+        restored, so opening it fails.
+    *Do*: Another session sends it a message; then the snapshot is repaired
+        and a client opens the session.
+    *Assert*: The sender is told it is kept; the open queues it once, without
+        starting a turn, and the inbox is empty.
+    """
+    # Prepare
+    project, target, cwd = await _stored_session_in_a_worktree(multiplex, tmp_path)
+    base = _unrestorable(project, cwd)
+    peer_model.calls = [
+        {
+            "name": "send_to_session",
+            "arguments": {"session_id": target, "message": "Go", "delivery": delivery},
+        }
+    ]
+
+    # Do
+    await _parked_sender(multiplex, project)
+    [sent] = await _tool_results(peer_model, 1)
+
+    # Assert
+    assert sent.get("session_id") == target, sent
+    assert sent.get("queued") is True, sent
+    assert sent.get("stored") is True, sent
+    [stored] = _stored_messages(tmp_path, target)
+    assert stored["entries"][0]["content"][0]["text"] == "Go"
+    Repo(project).git.update_ref("refs/vibe/reaped/missing", base)
+    await multiplex.initialize("5", account="alice", lends="alice-token")
+    await multiplex.request("5", "session/resume", {"sessionId": target})
+    await _until(
+        lambda: not _stored_messages(tmp_path, target), "the open queueing the message"
+    )
+    state = await _stored_state(multiplex, "5", target)
+    assert [
+        entry["content"][0]["text"]
+        for entry in state["history"]
+        if entry.get("role") == "user" and entry["content"][0]["text"] == "Go"
+    ] == ["Go"]
+    assert len(state["turns"]) == 1
+    assert not peer_model.received("Go")
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(120)
+@pytest.mark.usefixtures("short_credential_wait")
+async def test_a_stored_message_this_build_cannot_read_stays_and_the_open_succeeds(
+    multiplex: _Multiplex, peer_model: _PeerModel, tmp_path: Path
+) -> None:
+    # Prepare: a stored session with a message a newer build stored.
+    target = await _stored_session(multiplex, "3")
+    await _released(_lease(tmp_path, target), timeout_s=15)
+    meta = tmp_path / "sessions" / "unified" / target / "meta.json"
+    messages = [{"idempotencyKey": "new", "unknown": True}]
+    _store_inbox(meta, messages)
+
+    # Do
+    await multiplex.initialize("5", account="alice", lends="alice-token")
+    await multiplex.request("5", "session/resume", {"sessionId": target})
+
+    # Assert
+    assert _stored_messages(tmp_path, target) == [
+        {"idempotencyKey": "new", "unknown": True}
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(120)
+@pytest.mark.usefixtures("short_credential_wait")
+async def test_a_stored_message_stays_in_front_of_one_enqueued_with_the_open(
+    multiplex: _Multiplex,
+    peer_model: _PeerModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A stored message whose queueing is slow.
+    *Do*: A client opens the session and enqueues its own message at once.
+    *Assert*: The open answers without waiting for the stored message, and
+        the client's message is queued after it.
+    """
+    # Prepare
+    from vibe.app_server import _unified_harness_backend_adapter as adapter
 
     target = await _stored_session(multiplex, "3")
-    resume = UnifiedHarnessBackendHostAdapter.resume
+    await _released(_lease(tmp_path, target), timeout_s=15)
+    queued: list[str] = []
+    enqueue = adapter.UnifiedHarnessBackendAdapter.enqueue_turn
 
-    async def slow_resume(self: Any, params: Any, *args: Any, **kwargs: Any) -> Any:
-        if params.session_id == target:
-            await asyncio.sleep(21)
-        return await resume(self, params, *args, **kwargs)
+    async def slow_enqueue(self: Any, params: Any) -> Any:
+        text = params.user_entry.content[0].text
+        if text == "old":
+            await asyncio.sleep(1)
+        result = await enqueue(self, params)
+        queued.append(text)
+        return result
 
-    monkeypatch.setattr(UnifiedHarnessBackendHostAdapter, "resume", slow_resume)
+    monkeypatch.setattr(
+        adapter.UnifiedHarnessBackendAdapter, "enqueue_turn", slow_enqueue
+    )
+    meta = tmp_path / "sessions" / "unified" / target / "meta.json"
+    messages = [
+        {
+            "sessionId": target,
+            "idempotencyKey": "k-1",
+            "entries": [
+                {
+                    "role": "user",
+                    "entryId": "k-1",
+                    "content": [{"type": "text", "text": "old"}],
+                    "annotations": {},
+                }
+            ],
+            "sender": {"sessionId": "someone"},
+        }
+    ]
+    _store_inbox(meta, messages)
+
+    # Do
+    await multiplex.initialize("5", account="alice", lends="alice-token")
+    started = time.monotonic()
+    await multiplex.request("5", "session/resume", {"sessionId": target})
+    opened_in = time.monotonic() - started
+    await multiplex.request(
+        "5",
+        "session/turn/enqueue",
+        {
+            "sessionId": target,
+            "idempotencyKey": "live",
+            "entries": [
+                {
+                    "role": "user",
+                    "entryId": "live",
+                    "content": [{"type": "text", "text": "live"}],
+                    "annotations": {},
+                }
+            ],
+        },
+    )
+
+    # Assert
+    assert opened_in < 1
+    assert queued == ["old", "live"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(120)
+@pytest.mark.usefixtures("short_credential_wait")
+@pytest.mark.parametrize(
+    ("text", "starts_a_turn"),
+    [
+        ("plain words", False),
+        ("/tmp/notes are here", False),
+        ("/zzcloud the repo", True),
+    ],
+)
+async def test_a_stored_message_invoking_a_skill_starts_its_turn_at_the_next_open(
+    multiplex: _Multiplex,
+    peer_model: _PeerModel,
+    tmp_path: Path,
+    config_dir: Path,
+    text: str,
+    starts_a_turn: bool,
+) -> None:
+    # Prepare: a skill the user may invoke, and a stored session with a
+    # `start_turn` message left for it.
+    skill = config_dir / "skills" / "zzcloud"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text(
+        "---\nname: zzcloud\ndescription: Audit the repository.\n---\nAudit it.\n",
+        encoding="utf-8",
+    )
+    target = await _stored_session(multiplex, "3")
+    await _released(_lease(tmp_path, target), timeout_s=15)
+    meta = tmp_path / "sessions" / "unified" / target / "meta.json"
+    messages = [
+        {
+            "sessionId": target,
+            "idempotencyKey": "k-1",
+            "entries": [
+                {
+                    "role": "user",
+                    "entryId": "k-1",
+                    "content": [{"type": "text", "text": text}],
+                    "annotations": {},
+                }
+            ],
+            "sender": {"sessionId": "someone"},
+        }
+    ]
+    _store_inbox(meta, messages)
+
+    # Do
+    await multiplex.initialize("5", account="alice", lends="alice-token")
+    await multiplex.request("5", "session/resume", {"sessionId": target})
+
+    # Assert: a message naming a skill can only start a turn, so it does; any
+    # other waits in the session without one.
+    await _until(lambda: not _stored_messages(tmp_path, target), "the message queued")
+    if starts_a_turn:
+        await _until(lambda: peer_model.received(text), "the turn on the message")
+    else:
+        await asyncio.sleep(1)
+        assert not peer_model.received(text)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(120)
+@pytest.mark.usefixtures("short_credential_wait")
+@pytest.mark.parametrize("restore_s", [0.5, 3.0])
+async def test_a_stored_message_naming_a_skill_waits_for_the_skills_the_open_restores(
+    restore_s: float,
+    multiplex: _Multiplex,
+    peer_model: _PeerModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: Three stored messages, the second naming a skill, and an open
+        that restores its skills only after its response, as for cloud skills.
+    *Do*: A client opens the session.
+    *Assert*: The first is queued within the open; the others, in order, once
+        the restore is over, however long it takes, when `enqueue_turn` can
+        tell whether one invokes a skill.
+    """
+    # Prepare
+    from vibe.app_server import _unified_harness_backend_adapter as adapter
+    from vibe.core.utils.fetch_wait import FetchWait
+
+    target = await _stored_session(multiplex, "3")
+    await _released(_lease(tmp_path, target), timeout_s=15)
+    seen: list[str] = []
+
+    def start_registry_sync(self: Any) -> None:
+        async def restore() -> None:
+            await asyncio.sleep(restore_s)
+            seen.append("restored")
+
+        self._skill_restore_wait = FetchWait(
+            asyncio.ensure_future(restore()), name="skills", cap_seconds=1
+        )
+
+    enqueue = adapter.UnifiedHarnessBackendAdapter.enqueue_turn
+
+    async def recording_enqueue(self: Any, params: Any) -> Any:
+        seen.append(params.user_entry.content[0].text)
+        return await enqueue(self, params)
+
+    monkeypatch.setattr(
+        adapter.UnifiedHarnessBackendAdapter, "start_registry_sync", start_registry_sync
+    )
+    monkeypatch.setattr(
+        adapter.UnifiedHarnessBackendAdapter, "enqueue_turn", recording_enqueue
+    )
+    meta = tmp_path / "sessions" / "unified" / target / "meta.json"
+    messages = [
+        {
+            "sessionId": target,
+            "idempotencyKey": key,
+            "entries": [
+                {
+                    "role": "user",
+                    "entryId": key,
+                    "content": [{"type": "text", "text": text}],
+                    "annotations": {},
+                }
+            ],
+            "sender": {"sessionId": "someone"},
+        }
+        for key, text in (("k-1", "one"), ("k-2", "/zzcloud the repo"), ("k-3", "two"))
+    ]
+    _store_inbox(meta, messages)
+
+    # Do
+    await multiplex.initialize("5", account="alice", lends="alice-token")
+    await multiplex.request("5", "session/resume", {"sessionId": target})
+
+    # Assert
+    await _until(lambda: not _stored_messages(tmp_path, target), "the inbox settled")
+    assert seen == ["one", "restored", "/zzcloud the repo", "two"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(120)
+@pytest.mark.usefixtures("short_credential_wait")
+async def test_a_message_to_an_archived_session_that_cannot_be_opened_is_refused(
+    multiplex: _Multiplex, peer_model: _PeerModel, tmp_path: Path
+) -> None:
+    # Prepare: archived, and its worktree gone, as a cleanup leaves it.
+    project, target, cwd = await _stored_session_in_a_worktree(multiplex, tmp_path)
+    _unrestorable(project, cwd)
+    await multiplex.initialize("4", account="alice", lends=None)
+    await multiplex.request(
+        "4", "session/archive", {"sessionId": target, "archived": True}
+    )
+    peer_model.calls = [
+        {
+            "name": "send_to_session",
+            "arguments": {"session_id": target, "message": "Go", "delivery": "queue"},
+        }
+    ]
+
+    # Do
+    await _parked_sender(multiplex, project)
+    [sent] = await _tool_results(peer_model, 1)
+
+    # Assert
+    assert sent["result"]["error"]["details"] == {"reason": "session_archived"}, sent
+    assert _stored_messages(tmp_path, target) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(90)
+async def test_a_send_to_a_target_slow_to_open_answers_while_it_still_opens(
+    multiplex: _Multiplex,
+    peer_model: _PeerModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Prepare: the target is released as an idle one in Desktop is, then takes
+    # 21 s to open, as a large session does; the send waits 2 s of it.
+    from vibe.app_server import _idle_release, _session_peers
+    from vibe.app_server.server import AppServer
+
+    target = await _stored_session(multiplex, "3")
+    monkeypatch.setattr(_idle_release, "IDLE_SESSION_RELEASE_GRACE_S", 0.3)
+    await multiplex.initialize(
+        "5",
+        account="alice",
+        lends="alice-token",
+        client_tools={"idleSessionRelease": True},
+    )
+    await multiplex.request("5", "session/resume", {"sessionId": target})
+    await multiplex.wait_for_method("5", "session/released")
+    await _close(multiplex, "5")
+    await _released(_lease(tmp_path, target))
+    own_channel_request = AppServer._own_channel_request
+    opened: list[str] = []
+
+    def slow_own_channel_request(self: Any) -> Any:
+        request = own_channel_request(self)
+        if request is None:
+            return request
+
+        async def slow(session_id: str, method: str, params: dict[str, Any]) -> Any:
+            if session_id == target:
+                await asyncio.sleep(21)
+                opened.append(target)
+            return await request(session_id, method, params)
+
+        return slow
+
+    monkeypatch.setattr(AppServer, "_own_channel_request", slow_own_channel_request)
+    monkeypatch.setattr(_session_peers, "OPENING_SEND_WAIT_SECONDS", 2)
     peer_model.calls = [
         {
             "name": "send_to_session",
@@ -1978,8 +2897,11 @@ async def test_a_send_waits_for_a_target_slower_to_open_than_twenty_seconds(
     )
     [sent] = await _tool_results(peer_model, 1)
 
-    # Assert: delivered, not dropped.
+    # Assert: taken while the target still opens, then delivered, not dropped.
     assert sent.get("queued") is True, sent
+    assert sent.get("target_opening") is True, sent
+    assert opened == [], sent
+    await _until(lambda: opened == [target], "the target's open", timeout_s=40)
     await _released(_lease(tmp_path, target), timeout_s=15)
     assert "Go" in _history_texts(await _stored_state(multiplex, "4", target))
 

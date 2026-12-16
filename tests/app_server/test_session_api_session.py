@@ -15,7 +15,9 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     CompletedTermination,
     HistoryEntryAddedEvent,
     MessageHistoryEntry,
+    Outcome,
     PageRequest,
+    ReasoningHistoryEntry,
     RetryState,
     SessionRetryUpdatedEvent,
     SessionTokenUsage,
@@ -50,8 +52,10 @@ from tests.app_server._session_api_harness import (
 )
 from vibe.app_server._session_api_session import (
     ApiSessionState,
+    _commits_reply,
     context_reading,
     final_answer,
+    runtime_turn,
 )
 from vibe.app_server._unified_history_projection import project_raw_history_entry
 
@@ -134,7 +138,7 @@ async def test_batches_give_the_state_the_runtime_publishes(
     assert state.history == [
         entry
         for raw in runtime.history.entries
-        for entry in project_raw_history_entry(raw, (tmp_path,))
+        for entry in project_raw_history_entry(raw, (tmp_path,), session_id="session-1")
     ]
     await transport.close()
     await host.shutdown()
@@ -1312,3 +1316,92 @@ def test_session_api_open_question_callback_tolerates_unknown_fields() -> None:
     assert isinstance(callback, PublicCallbackEntry)
     assert isinstance(callback.detail, UserInputCallbackDetail)
     assert callback.detail.request.questions[0].question == "Enqueue the PR?"
+
+
+@pytest.mark.parametrize(
+    ("details", "start_is_input", "expected"),
+    [
+        pytest.param({"inputEntryId": "queued-1"}, True, "queued-1", id="queued"),
+        pytest.param({}, True, "first-1", id="shown start"),
+        pytest.param({}, False, None, id="hidden start"),
+    ],
+)
+def test_a_turn_without_an_input_in_history_answers_its_details_then_its_start(
+    details: dict[str, JsonValue], start_is_input: bool, expected: str | None
+) -> None:
+    """*Prepare*: A Turn whose details may name its queued prompt, and whose
+        first entry may be no user message Vibe shows.
+    *Do*: Build Vibe's Turn with no input worked out from history.
+    *Assert*: The details' input wins, then the first entry when it is a shown
+        user message; a Turn Vibe's hidden prompt started names none, as on
+        the local runtime.
+    """
+    # Prepare
+    turn = TurnState(
+        id="turn-1", status="running", started_at=1, history_entry_ids=["first-1"]
+    )
+
+    # Do
+    raw = runtime_turn(
+        turn, "session-1", details, fallback_started_at=0, start_is_input=start_is_input
+    )
+
+    # Assert
+    assert raw["inputEntryId"] == expected
+
+
+@pytest.mark.parametrize("entry_kind", ["message", "reasoning"])
+@pytest.mark.parametrize(
+    ("outcome", "annotations", "expected"),
+    [
+        pytest.param(None, {}, True, id="committed"),
+        pytest.param(Outcome(cause="interrupt"), {}, False, id="outcome interrupt"),
+        pytest.param(Outcome(cause="retry"), {}, False, id="outcome retry"),
+        pytest.param(
+            Outcome.model_validate({"type": "future_type"}),
+            {},
+            True,
+            id="unknown outcome type",
+        ),
+        pytest.param(
+            None,
+            {"vibe.outcome": {"type": "discarded", "cause": "interrupt"}},
+            False,
+            id="annotation discarded",
+        ),
+    ],
+)
+def test_commits_reply_excludes_discarded_entries(
+    entry_kind: Literal["message", "reasoning"],
+    outcome: Outcome | None,
+    annotations: dict[str, JsonValue],
+    expected: bool,
+) -> None:
+    entry: MessageHistoryEntry | ReasoningHistoryEntry = (
+        MessageHistoryEntry(
+            id="msg-1",
+            index=1,
+            turn_id="turn-1",
+            created_at=1,
+            updated_at=1,
+            generation_status="complete",
+            role="assistant",
+            content=[TextContentBlock(text="answer")],
+            outcome=outcome,
+            annotations=annotations,
+        )
+        if entry_kind == "message"
+        else ReasoningHistoryEntry(
+            id="reason-1",
+            index=1,
+            turn_id="turn-1",
+            created_at=1,
+            updated_at=1,
+            generation_status="complete",
+            text="thinking",
+            outcome=outcome,
+            annotations=annotations,
+        )
+    )
+
+    assert _commits_reply(entry) is expected

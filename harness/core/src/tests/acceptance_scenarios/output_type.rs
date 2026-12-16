@@ -63,7 +63,7 @@ fn an_output_type_applies_to_the_turn_it_starts_only() {
             tool_result.clone(),
             running("turn-city")
                 .dispatch(typed_llm_call(1))
-                .observe_tool_result(&tool, &tool_result)
+                .observe_tool_result(&tool, &tool_result, 0)
                 .observe(tool_execution_finished(
                     "turn-city",
                     "call-city",
@@ -206,4 +206,32 @@ fn a_malformed_output_type_is_rejected() {
             }),
         );
     }
+}
+
+/// *Prepare*: A turn starts with output type `City`, and the model is offered the `read_file` tool.
+/// *Do*: Answer with JSON whose `name` is `read_file`, next to an `arguments` key.
+/// *Assert*: A typed answer is JSON, not a tool call written as text, so it is the turn's answer.
+#[test]
+fn a_typed_answer_that_names_a_tool_is_the_turns_answer() {
+    // Prepare
+    let turn_id = "turn-typed-tool-name";
+    let mut runtime = SynchronousRuntime::new(config());
+    let first = runtime
+        .apply(
+            user_message_with_output_type(turn_id, "Which file?", "queue", city()),
+            running(turn_id)
+                .dispatch(typed_llm_call(0))
+                .observe(turn_started(turn_id, "Which file?")),
+        )
+        .only_action();
+
+    // Do
+    runtime.finish_turn_with_text(
+        turn_id,
+        &first,
+        r#"{"name": "read_file", "arguments": "city.txt"}"#,
+    );
+
+    // Assert
+    assert_eq!(first["iteration"], 0);
 }

@@ -188,6 +188,17 @@ async def test_scheduled_loop_mutations_are_atomic_when_persistence_fails(
 
 
 @pytest.mark.asyncio
+async def test_clearing_an_unused_schedule_does_not_create_a_store(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "scheduled-loops.json"
+    loops = UnifiedScheduledLoops(path, persistent=lambda: True)
+
+    assert await loops.clear() == 0
+    assert not path.exists()
+
+
+@pytest.mark.asyncio
 async def test_updating_a_loop_prompt_keeps_its_identity_and_next_run(
     tmp_path: Path,
 ) -> None:
@@ -818,3 +829,28 @@ async def test_a_stale_edit_of_a_loop_over_a_year_conflicts_instead_of_hitting_t
 
     # Assert
     assert await loops.list() == [weekly]
+
+
+@pytest.mark.asyncio
+async def test_scheduled_loops_persist_runs_file_prep_off_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    loop_thread = threading.get_ident()
+    touch_threads: list[int] = []
+    real_touch = Path.touch
+
+    def tracked_touch(self: Path, *args: object, **kwargs: object) -> None:
+        if self.name in {"loops.json", "loops.origins.json"}:
+            touch_threads.append(threading.get_ident())
+        real_touch(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "touch", tracked_touch)
+    loops = UnifiedScheduledLoops(
+        tmp_path / "nested" / "loops.json", persistent=lambda: True
+    )
+    await loops.create("1m", "check off loop")
+
+    assert touch_threads
+    assert all(tid != loop_thread for tid in touch_threads)

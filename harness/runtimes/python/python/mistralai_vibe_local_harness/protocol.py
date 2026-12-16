@@ -27,9 +27,7 @@ type RustHookPoint = Literal[
     "post_tool_call",
 ]
 
-# Every built-in Core can name in a Step Protocol Action. This Runtime does not
-# enable `agents.list_configs` (see `RustEnabledAgentTools`), so it is absent from
-# `RUNTIME_BUILTIN_TOOL_NAMES`, the built-ins this Runtime implements.
+# Every built-in Core can name in a Step Protocol Action.
 RustRuntimeBuiltinToolName = Literal[
     "self.wait",
     "self.sleep",
@@ -70,6 +68,7 @@ RUNTIME_BUILTIN_TOOL_NAMES: tuple[RustRuntimeBuiltinToolName, ...] = (
     "process.write",
     "process.list",
     "process.stop",
+    "agents.list_configs",
     "agents.list",
     "agents.spawn",
     "subagent.list",
@@ -232,10 +231,26 @@ class RustEnabledRuntimeToolFeature(RustProtocolModel):
     mode: Literal["enabled"] = "enabled"
 
 
+type RustAgentOperation = Literal[
+    "list_configs", "list", "spawn", "send_message", "interrupt"
+]
+
+# Core's `default_operations`, never written: a change to both reaches saved Sessions.
+DEFAULT_AGENT_OPERATIONS: tuple[RustAgentOperation, ...] = (
+    "list_configs",
+    "list",
+    "spawn",
+    "send_message",
+    "interrupt",
+)
+
+
 class RustEnabledAgentTools(RustEnabledRuntimeToolFeature):
     conversation_forking: bool = False
-    operations: list[Literal["list", "spawn", "send_message", "interrupt"]] = Field(
-        default_factory=lambda: ["list", "spawn", "send_message", "interrupt"]
+    # Omitted while default, so a build without `list_configs` reads its own four.
+    operations: list[RustAgentOperation] = Field(
+        default_factory=lambda: list(DEFAULT_AGENT_OPERATIONS),
+        exclude_if=lambda value: sorted(value) == sorted(DEFAULT_AGENT_OPERATIONS),
     )
     idle_message_starts: Literal["direct_children", "none"] = Field(
         default="direct_children", exclude_if=lambda value: value == "direct_children"
@@ -483,6 +498,11 @@ class RustModelFacts(RustProtocolModel):
     # The kinds of input the model reads: text always, at most once each.
     input_modalities: list[RustInputModality]
     image_cost: RustImageCostRule
+    # The most images one request holds; Core sends the newest and a note for each older one.
+    # Omitted means no limit.
+    max_images: Annotated[int | None, Field(gt=0)] = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     def accepts_images(self) -> bool:
         """Whether the model reads images."""
@@ -547,6 +567,11 @@ class RustContextSettings(RustProtocolModel):
     compaction_model_window: RustCompactionModelWindow | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    # The image limit of a separate compaction model; omitted means
+    # `model_facts.max_images`.
+    compaction_model_max_images: Annotated[int | None, Field(gt=0)] = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     # The bound on the live instructions; omitted means Core's defaults.
     instructions: RustInstructionsSettings | None = Field(
         default=None, exclude_if=lambda value: value is None
@@ -581,6 +606,9 @@ class RustProgrammaticToolSettings(RustProtocolModel):
     max_operations: int = Field(gt=0)
     max_elapsed_ms: int = Field(gt=0)
     max_sleep_ms: int = Field(gt=0)
+    max_round_ms: int | None = Field(
+        default=None, gt=0, le=2000, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def validate_limits(self) -> Self:
@@ -645,6 +673,13 @@ class RustHarnessSettings(RustProtocolModel):
     context: RustContextSettings
     tools: RustToolSettings
     prompts: RustPromptSettings = Field(default_factory=RustPromptSettings)
+
+    def lists_agent_configs(self) -> bool:
+        agents = self.tools.subagents
+        return (
+            isinstance(agents, RustEnabledAgentTools)
+            and "list_configs" in agents.operations
+        )
 
 
 def _reject_core_instructions_key(key: str) -> str:
@@ -1264,8 +1299,38 @@ class RustPreAgentTurnHookInput(RustProtocolModel):
     )
 
 
+class RustHookContextCategory(RustProtocolModel):
+    # An open set: Core may name a category this build does not know.
+    id: str = Field(min_length=1)
+    tokens: int = Field(ge=0)
+
+
+class RustHookContextUsage(RustProtocolModel):
+    """How full the agent model's context is after a model call.
+
+    ``tokens`` is the reply's total tokens, from the usage the provider reported.
+    ``categories`` split ``tokens`` by what fills it.
+    """
+
+    tokens: int | None = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None
+    )
+    context_window: int = Field(ge=1)
+    # Omitted when automatic compaction is off.
+    compaction_threshold: int | None = Field(
+        default=None, ge=1, exclude_if=lambda value: value is None
+    )
+    categories: list[RustHookContextCategory] = Field(
+        default_factory=list, exclude_if=lambda value: not value
+    )
+
+
 class RustCompletionHookInput(RustProtocolModel):
     candidate: RustCompletionCandidate
+    # Read-only. Core always sets it; a request journaled before Core measured it has none.
+    context: RustHookContextUsage | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class RustPreToolCallHookInput(RustProtocolModel):
@@ -1342,6 +1407,9 @@ class RustToolResultCommittedObservation(RustProtocolModel):
     call_id: str
     call: RustExternalToolCall
     result: RustToolResult
+    duration_ms: int | None = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None
+    )
 
 
 class RustToolExecutionStartedObservation(RustProtocolModel):
@@ -2044,6 +2112,9 @@ class RustToolSucceededEvent(RustProtocolModel):
     action_id: str
     call_id: str
     result: RustToolSuccessResult
+    duration_ms: int | None = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None
+    )
 
 
 class RustToolFailedEvent(RustProtocolModel):
@@ -2051,6 +2122,9 @@ class RustToolFailedEvent(RustProtocolModel):
     action_id: str
     call_id: str
     result: RustToolFailureResult
+    duration_ms: int | None = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None
+    )
 
 
 class RustFilesystemWriteResult(RustProtocolModel):
@@ -2470,7 +2544,9 @@ __all__ = [
     "RustHarnessSettings",
     "RustHookCallAction",
     "RustHookCompletedEvent",
+    "RustHookContextCategory",
     "RustHookContextMessage",
+    "RustHookContextUsage",
     "RustHookContinue",
     "RustHookFailedEvent",
     "RustHookPoint",

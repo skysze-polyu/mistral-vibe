@@ -1,4 +1,4 @@
-"""The Host's picker reads report a config the user can fix as a configuration error.
+"""Host reads without a session report a fixable config as a configuration error.
 
 Regression: ``config/read`` without a session, ``agents/list`` and ``skills/list``
 answered ``internal_error`` when strict_config refused the config or the config
@@ -19,10 +19,10 @@ from vibe.app_server._process_services import ProcessServices
 from vibe.app_server.protocol import ProtocolErrorCode
 from vibe.core.config.harness_files import HarnessFilesManager
 
-_PICKER_READS = ["config/read", "agents/list", "skills/list"]
+_SESSIONLESS_READS = ["config/read", "agents/list", "skills/list"]
 
 
-async def _picker_read_error(
+async def _sessionless_read_error(
     method: str, *, process_services: ProcessServices
 ) -> RequestFailure:
     handler = HostRequestHandler(
@@ -41,12 +41,12 @@ async def _picker_read_error(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("method", _PICKER_READS)
+@pytest.mark.parametrize("method", _SESSIONLESS_READS)
 async def test_a_strict_config_refusal_is_a_configuration_error(
     config_dir: Path, method: str, process_services: ProcessServices
 ) -> None:
     """*Prepare*: A user config with strict_config on and a misspelt setting.
-    *Do*: Make a picker read without a session.
+    *Do*: Make a read without a session.
     *Assert*: Invalid params of kind configuration, naming the setting.
     """
     # Prepare
@@ -58,7 +58,7 @@ async def test_a_strict_config_refusal_is_a_configuration_error(
     )
 
     # Do
-    error = await _picker_read_error(method, process_services=process_services)
+    error = await _sessionless_read_error(method, process_services=process_services)
 
     # Assert
     assert error.code is ProtocolErrorCode.INVALID_PARAMS
@@ -67,19 +67,19 @@ async def test_a_strict_config_refusal_is_a_configuration_error(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("method", _PICKER_READS)
+@pytest.mark.parametrize("method", _SESSIONLESS_READS)
 async def test_an_unparsable_config_is_a_configuration_error(
     config_dir: Path, method: str, process_services: ProcessServices
 ) -> None:
     """*Prepare*: A user config that is not valid TOML.
-    *Do*: Make a picker read without a session.
+    *Do*: Make a read without a session.
     *Assert*: Invalid params of kind configuration, as a session start reports.
     """
     # Prepare
     (config_dir / "config.toml").write_text("active_model = [\n", encoding="utf-8")
 
     # Do
-    error = await _picker_read_error(method, process_services=process_services)
+    error = await _sessionless_read_error(method, process_services=process_services)
 
     # Assert
     assert error.code is ProtocolErrorCode.INVALID_PARAMS
@@ -88,12 +88,37 @@ async def test_an_unparsable_config_is_a_configuration_error(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("method", _PICKER_READS)
+@pytest.mark.parametrize("method", _SESSIONLESS_READS)
+async def test_an_unparsable_config_fragment_is_a_configuration_error(
+    config_dir: Path, method: str, process_services: ProcessServices
+) -> None:
+    """*Prepare*: A ``config.d`` fragment that is not valid TOML.
+    *Do*: Make a read without a session.
+    *Assert*: Invalid params of kind configuration, naming the fragment, as a
+    broken config.toml reports.
+    """
+    # Prepare
+    fragment = config_dir / "config.d" / "broken.toml"
+    fragment.parent.mkdir()
+    fragment.write_text("active_model = [\n", encoding="utf-8")
+
+    # Do
+    error = await _sessionless_read_error(method, process_services=process_services)
+
+    # Assert
+    assert error.code is ProtocolErrorCode.INVALID_PARAMS
+    assert error.data == {"kind": "configuration"}
+    assert str(error).startswith("Cannot load the Vibe config.")
+    assert str(fragment) in str(error)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", _SESSIONLESS_READS)
 async def test_a_value_the_schema_refuses_is_a_configuration_error(
     config_dir: Path, method: str, process_services: ProcessServices
 ) -> None:
     """*Prepare*: A user config with a value the Vibe schema refuses.
-    *Do*: Make a picker read without a session.
+    *Do*: Make a read without a session.
     *Assert*: Invalid params of kind configuration, naming the setting, as a
     session start reports.
     """
@@ -105,7 +130,7 @@ async def test_a_value_the_schema_refuses_is_a_configuration_error(
     )
 
     # Do
-    error = await _picker_read_error(method, process_services=process_services)
+    error = await _sessionless_read_error(method, process_services=process_services)
 
     # Assert
     assert error.code is ProtocolErrorCode.INVALID_PARAMS
@@ -116,7 +141,7 @@ async def test_a_value_the_schema_refuses_is_a_configuration_error(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("method", _PICKER_READS)
+@pytest.mark.parametrize("method", _SESSIONLESS_READS)
 async def test_an_mcp_server_without_a_name_is_a_configuration_error(
     config_dir: Path, method: str, process_services: ProcessServices
 ) -> None:
@@ -128,7 +153,7 @@ async def test_an_mcp_server_without_a_name_is_a_configuration_error(
     )
 
     # Do
-    error = await _picker_read_error(method, process_services=process_services)
+    error = await _sessionless_read_error(method, process_services=process_services)
 
     # Assert
     assert error.code is ProtocolErrorCode.INVALID_PARAMS
@@ -138,3 +163,34 @@ async def test_an_mcp_server_without_a_name_is_a_configuration_error(
         " mcp_servers from user-toml has no 'name'. Add 'name' to every"
         " [[mcp_servers]] entry."
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", _SESSIONLESS_READS)
+async def test_config_fragments_that_cannot_combine_are_a_configuration_error(
+    config_dir: Path, method: str, process_services: ProcessServices
+) -> None:
+    """*Prepare*: Two ``config.d`` fragments, one listing providers and a later
+    one setting ``providers`` to a string.
+    *Do*: Make a read without a session.
+    *Assert*: Invalid params of kind configuration, naming the later file, as
+    the same clash between config.toml and another layer reports.
+    """
+    # Prepare
+    fragments = config_dir / "config.d"
+    fragments.mkdir()
+    (fragments / "10-providers.toml").write_text(
+        '[[providers]]\nname = "ollama"\napi_base = "http://localhost:11434/v1"\n',
+        encoding="utf-8",
+    )
+    (fragments / "20-typo.toml").write_text('providers = "ollama"\n', encoding="utf-8")
+
+    # Do
+    error = await _sessionless_read_error(method, process_services=process_services)
+
+    # Assert
+    assert error.code is ProtocolErrorCode.INVALID_PARAMS
+    assert error.data == {"kind": "configuration"}
+    assert str(error).startswith("Cannot load the Vibe config.")
+    assert str(fragments) in str(error)
+    assert "'providers' in the 20-typo.toml layer" in str(error)

@@ -1,10 +1,11 @@
 [project]
 name = "mistral-vibe"
-version = "3.2.1"
+version = "3.2.4"
 description = "Minimal CLI coding agent by Mistral"
 readme = "README.md"
 requires-python = ">=3.12"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 authors = [{ name = "Mistral AI" }]
 keywords = [
     "ai",
@@ -17,7 +18,6 @@ keywords = [
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",
@@ -43,7 +43,7 @@ dependencies = [
     "click==8.3.3 ; sys_platform != 'emscripten'",
     "colorama==0.4.6 ; sys_platform == 'win32'",
     "croniter==6.2.4",
-    "cryptography==50.0.0",
+    "cryptography==51.0.0",
     "eval-type-backport==0.3.1",
     "filelock==4.2.1",
     "gitdb==4.0.12",
@@ -76,7 +76,7 @@ dependencies = [
     "miniaudio==1.73",
     "mistralai==3.5.0",
     "mistralai-otel-observability==0.5.2",
-    "mistralai-vibe-harness==0.1.33",
+    "mistralai-vibe-harness==0.1.44",
     "more-itertools==11.0.2",
     "opentelemetry-api==1.45.1",
     "opentelemetry-exporter-http-transport==0.66b1",
@@ -148,8 +148,8 @@ default = true
 name = "pypi"
 url = "https://pypi.org/simple"
 
-# CI puts the private Gemfury index first, and Gemfury has Harness builds that
-# are not on PyPI. Pinning the index keeps every lock on PyPI releases, which
+# CI puts a private index first, and that index has Harness builds that are
+# not on PyPI. Pinning the index keeps every lock on PyPI releases, which
 # the public release needs. The release sync renames this index to `pypi`.
 [tool.uv.sources]
 mistralai-vibe-harness = { index = "pypi" }
@@ -213,8 +213,15 @@ required-version = ">=0.8.0"
 # Wheels go through Maturin and ignore this table.
 module-name = "vibe"
 module-root = ""
-source-include = ["build_backend/**", "LICENSE", "rust-toolchain.toml"]
-source-exclude = ["vibe/_bin", "vibe/cli-rust/target"]
+source-include = ["build_backend/**", "LICENSE", "rust-toolchain.toml", "scripts/ci/vibe-musl-turn-smoke.py"]
+# Rust tests and agent instructions stay out of the public sdist: they are not
+# needed to build the wheel and they name internal hosts and repositories.
+source-exclude = [
+  "vibe/_bin",
+  "vibe/cli-rust/target",
+  "vibe/cli-rust/tests",
+  "**/AGENTS.md",
+]
 
 [dependency-groups]
 dev = [
@@ -331,6 +338,8 @@ markers = [
     "unified_default: e2e test spawning the unflagged unified-default binary",
     "both_paths: backend contract test run with the Session API switch off and on",
     "one_path: backend contract test run with the Session API switch on only",
+    "target_tail_reads: needs a harness that reopens a Session with only its newest history loaded",
+    "online_setup: e2e test that reaches the network to build or install, then goes offline itself",
 ]
 filterwarnings = [
     # (e2e) streaming mock server is started in a thread; and the cli is spawn in a fork

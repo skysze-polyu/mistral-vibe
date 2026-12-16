@@ -2,12 +2,14 @@
 
 mod capture;
 mod dispatch;
+mod footer;
 mod option_gesture;
 pub mod pixels;
+mod screen;
 mod scrollbar;
 
 pub use option_gesture::option_gesture;
-pub use scrollbar::{drag_scroll, register_scrollbar, scrollbar_tracks};
+pub use scrollbar::{covered_rows, drag_scroll, register_scrollbar, scrollbar_tracks};
 
 pub(crate) use capture::cancel_capture;
 pub use dispatch::{open_link, toggle_effect_at};
@@ -51,6 +53,7 @@ pub enum MouseTarget {
     ThinkingPicker,
     ModePicker,
     TasksPanel,
+    TranscriptSearch,
     RailWindow,
     LogLevelPicker,
     ArtifactsModal,
@@ -76,6 +79,7 @@ pub enum MouseTarget {
     SkillsBody,
     McpOAuth,
     ConnectorAuth,
+    OidcMigration,
     DebugConsole,
     Config,
     ConfigEditor,
@@ -86,6 +90,7 @@ pub enum MouseTarget {
     TodoSidebar,
     Onboarding,
     OnboardingThemeList,
+    OnboardingTenantList,
     OnboardingPreview,
     OnboardingLinks,
     OnboardingInputs,
@@ -105,12 +110,18 @@ enum Capture {
     Scrollbar,
     ScrollbarTrack,
     Target(MouseTarget),
+    /// A press on a click target under a selection: it selects as usual, but its release clicks nothing.
+    SelectOnly(MouseTarget),
 }
 
 /// Mouse gesture state owned by the central router.
 #[derive(Default)]
 pub struct MouseState {
     capture: Option<Capture>,
+    /// Screen cell of the left press in flight, whether or not it started a selection.
+    pressed: Option<(u16, u16)>,
+    /// The pointer left the pressed cell during the gesture: its release selects, never clicks.
+    left_press: bool,
     scrollbars: scrollbar::Scrollbars,
 }
 
@@ -121,7 +132,10 @@ impl MouseState {
 
     /// A press on a target owns the pointer until its release: the gesture that holds cell reports.
     pub fn holds_target(&self) -> bool {
-        matches!(self.capture, Some(Capture::Target(_)))
+        matches!(
+            self.capture,
+            Some(Capture::Target(_) | Capture::SelectOnly(_))
+        )
     }
 }
 
@@ -138,14 +152,42 @@ pub fn register_region(app: &mut App, area: Rect, target: MouseTarget) {
     });
 }
 
+/// Whether a left release at `at` ends a click: the pointer never left the pressed cell, and no word or row click.
+/// Moving to another cell selects, down to a single character. A button acts on release only when this holds, even when the press started no selection (on a border or a blank).
+pub fn clicked(app: &App, at: (u16, u16)) -> bool {
+    let chained = app.selection.press == app.view.mouse.pressed
+        && app.selection.granularity != crate::selection::Granularity::Char;
+    app.view.mouse.pressed == Some(at) && !app.view.mouse.left_press && !chained
+}
+
+/// End the gesture in flight without a click: its release only ends the selection.
+pub(crate) fn release_clicks_nothing(app: &mut App) {
+    if let Some(Capture::Target(target)) = app.view.mouse.capture {
+        app.view.mouse.capture = Some(Capture::SelectOnly(target));
+    }
+}
+
+/// Whether `target` registered exactly `area` this frame.
+pub fn registered(app: &App, target: MouseTarget, area: Rect) -> bool {
+    app.view
+        .mouse_regions
+        .iter()
+        .any(|region| region.target == target && region.area == area)
+}
+
 /// Return the topmost painted target under a screen cell.
 pub fn target_at(app: &App, at: (u16, u16)) -> Option<MouseTarget> {
+    region_at(app, at).map(|(target, _)| target)
+}
+
+/// The topmost painted target under a screen cell, with its area.
+pub fn region_at(app: &App, at: (u16, u16)) -> Option<(MouseTarget, Rect)> {
     app.view
         .mouse_regions
         .iter()
         .rev()
         .find(|region| contains(region.area, at))
-        .map(|region| region.target)
+        .map(|region| (region.target, region.area))
 }
 
 pub(crate) fn scrollbar_at(app: &App, at: (u16, u16)) -> bool {
@@ -177,6 +219,9 @@ pub fn handle(
     }
     if let Some(target) = target.filter(|_| !off_grid) {
         dispatch(app, client, config_tx, target, event);
+        if event.kind == MouseEventKind::Down(MouseButton::Left) {
+            screen::press(app, (event.column, event.row));
+        }
     }
 }
 
@@ -213,28 +258,72 @@ pub fn route_at(app: &mut App, event: MouseEvent, row: f64) -> Option<MouseTarge
                 }
                 return None;
             }
+            let inert = crate::hover::inert_at(app, at);
             let target = target_at(app, at)?;
-            app.view.mouse.capture = Some(Capture::Target(target));
+            app.view.mouse.pressed = Some(at);
+            app.view.mouse.left_press = false;
+            // The target's press tells whether it selects; a press cell left from an earlier gesture would say it does.
+            app.selection.press = None;
+            app.selection.press_owner = None;
+            app.view.mouse.capture = Some(match inert {
+                true => Capture::SelectOnly(target),
+                false => Capture::Target(target),
+            });
             Some(target)
         }
-        MouseEventKind::Drag(MouseButton::Left) => match app.view.mouse.capture {
-            Some(Capture::Scrollbar) => {
-                scrollbar::drag(app, row);
-                None
+        MouseEventKind::Drag(MouseButton::Left) => {
+            if app.view.mouse.pressed != Some(at) {
+                app.view.mouse.left_press = true;
             }
-            Some(Capture::ScrollbarTrack) => {
-                scrollbar::move_track(app, at);
-                None
+            match app.view.mouse.capture {
+                Some(Capture::Scrollbar) => {
+                    scrollbar::drag(app, row);
+                    None
+                }
+                Some(Capture::ScrollbarTrack) => {
+                    scrollbar::move_track(app, at);
+                    None
+                }
+                // A screen selection is the router's own: the target sees no drag.
+                Some(Capture::Target(_) | Capture::SelectOnly(_))
+                    if selection::screen::dragging(app) =>
+                {
+                    selection::drag(app, at);
+                    None
+                }
+                Some(Capture::Target(target) | Capture::SelectOnly(target)) => Some(target),
+                None => None,
             }
-            Some(Capture::Target(target)) => Some(target),
-            None => None,
-        },
+        }
         MouseEventKind::Up(MouseButton::Left) => match app.view.mouse.capture.take() {
             Some(Capture::Scrollbar | Capture::ScrollbarTrack) => {
                 scrollbar::cancel(app);
                 None
             }
+            // A click drops the screen selection and reaches the target; anything longer selects.
+            Some(Capture::Target(target)) if selection::screen::dragging(app) => {
+                if clicked(app, at) {
+                    selection::screen::drop_click(app);
+                    // A click on a click target ends the chain, so the next click acts again instead of selecting a word.
+                    if crate::hover::clickable(app, at) {
+                        app.selection.chain = Default::default();
+                    }
+                    return Some(target);
+                }
+                selection::release(app);
+                None
+            }
             Some(Capture::Target(target)) => Some(target),
+            // The router ends the selection itself, so the target never sees a click; a click only clears it.
+            Some(Capture::SelectOnly(_)) => {
+                let click = clicked(app, at);
+                selection::release(app);
+                if click {
+                    app.selection.region = None;
+                    app.selection.bottom_bar = None;
+                }
+                None
+            }
             None => None,
         },
         // The hover marker follows the mouse
@@ -265,6 +354,7 @@ fn handle_wheel(app: &mut App, event: MouseEvent) -> bool {
         target,
         MouseTarget::Onboarding
             | MouseTarget::OnboardingThemeList
+            | MouseTarget::OnboardingTenantList
             | MouseTarget::OnboardingPreview
             | MouseTarget::OnboardingLinks
             | MouseTarget::OnboardingInputs
@@ -279,8 +369,8 @@ fn handle_wheel(app: &mut App, event: MouseEvent) -> bool {
     }
     match target {
         // The console's wheel scrolls its log and may load older pages, which
-        // needs the client: dispatch (not this client-free router) runs it.
-        MouseTarget::DebugConsole => return false,
+        // needs the client; the wizard tenant picker lives outside App.
+        MouseTarget::DebugConsole | MouseTarget::OnboardingTenantList => return false,
         MouseTarget::Transcript | MouseTarget::JumpToBottom | MouseTarget::StickyPrompt => {
             scroll_chat(app, up, MOUSE_SCROLL_STEP)
         }
@@ -303,6 +393,7 @@ fn handle_wheel(app: &mut App, event: MouseEvent) -> bool {
         | MouseTarget::Config
         | MouseTarget::SubagentList
         | MouseTarget::TasksPanel
+        | MouseTarget::TranscriptSearch
         | MouseTarget::Question => {
             if let Some(list) = option_list(app, target) {
                 list.wheel(!up, MOUSE_SCROLL_STEP as usize);
@@ -327,6 +418,7 @@ fn handle_wheel(app: &mut App, event: MouseEvent) -> bool {
             };
         }
         MouseTarget::Approval => approval::wheel(app, !up),
+        MouseTarget::OidcMigration => crate::oidc_migration::wheel(app, !up),
         MouseTarget::RailWindow => crate::rail::scroll(app, !up, MOUSE_SCROLL_STEP as usize),
         MouseTarget::CodePreview => crate::code_preview::wheel(app, up),
         // The wizard's own regions never reach the loop: the wizard is a
@@ -366,6 +458,7 @@ pub fn scroll_chat(app: &mut App, up: bool, step: u16) {
         app.view.scroll_target = app.view.scroll_target.saturating_add(step);
     } else {
         app.view.scroll_target = app.view.scroll_target.saturating_sub(step);
+        app.view.top_pin = None;
     }
 }
 

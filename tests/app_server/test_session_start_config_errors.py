@@ -245,6 +245,96 @@ async def test_starting_an_agent_with_one_bash_timeout_is_a_configuration_error(
 
 
 @pytest.mark.parametrize(
+    ("agent_file", "problem"),
+    [
+        pytest.param(
+            '[instructions]\ntext = "Be terse."\n',
+            "instructions must be a string, not a table.",
+            id="table instructions",
+        ),
+        pytest.param(
+            'instructions = ["Be terse."]\n',
+            "instructions must be a string, not an array.",
+            id="array instructions",
+        ),
+        pytest.param(
+            "instructions = 1\n",
+            "instructions must be a string, not a number.",
+            id="number instructions",
+        ),
+        pytest.param(
+            "[description]\ntext = 1\n",
+            "description must be a string, not a table.",
+            id="table description",
+        ),
+        pytest.param(
+            "display_name = true\n",
+            "display_name must be a string, not a boolean.",
+            id="boolean display name",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_starting_an_agent_with_a_text_setting_that_is_not_a_string_is_a_configuration_error(
+    config_dir: Path,
+    write_config: Callable[[str], None],
+    client: AppServerClient,
+    agent_file: str,
+    problem: str,
+) -> None:
+    # Prepare
+    write_config("")
+    agents = config_dir / "agents"
+    agents.mkdir()
+    (agents / "terse.toml").write_text(agent_file, encoding="utf-8")
+
+    # Do
+    with pytest.raises(AppServerResponseError) as exc_info:
+        await client.request(
+            "session/start", SessionStartParams(agent_config=AgentConfig(agent="terse"))
+        )
+
+    # Assert
+    error = exc_info.value.error
+    assert error.code is ProtocolErrorCode.INVALID_PARAMS
+    assert error.data == {"kind": "configuration"}
+    assert error.message == (
+        "Cannot load the Vibe config."
+        f" Agent 'terse' in {agents / 'terse.toml'}: {problem}"
+    )
+
+
+@pytest.mark.parametrize(
+    "agent_file",
+    [
+        pytest.param('description = "Helps."\ninstructions = {}\n', id="instructions"),
+        pytest.param("description = 1\n", id="description"),
+        pytest.param('description = "Helps."\ndisplay_name = 1\n', id="display name"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_subagent_with_a_text_setting_that_is_not_a_string_does_not_stop_a_session(
+    config_dir: Path,
+    write_config: Callable[[str], None],
+    client: AppServerClient,
+    agent_file: str,
+) -> None:
+    # Prepare
+    write_config("")
+    agents = config_dir / "agents"
+    agents.mkdir()
+    (agents / "helper.toml").write_text(
+        f'agent_type = "subagent"\n{agent_file}', encoding="utf-8"
+    )
+
+    # Do
+    started = await client.request("session/start", SessionStartParams())
+
+    # Assert
+    assert started["state"]["session"]["id"]
+
+
+@pytest.mark.parametrize(
     ("agent", "message"),
     [
         pytest.param("typo", "Agent 'typo' not found.", id="unknown"),
@@ -351,4 +441,35 @@ async def test_a_disabled_default_policy_is_named_once(
         "Cannot load the Vibe config. default_approval_policy 'accept-edits' is in"
         " 'disabled_agents' ['accept-edits']. Remove 'accept-edits' from"
         " 'disabled_agents', or set 'default_approval_policy' to an enabled policy."
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_model_window_too_small_for_vibe_is_a_configuration_error(
+    write_config: Callable[[str], None], client: AppServerClient
+) -> None:
+    """*Prepare*: A config whose model's context window is too small to hold
+    Vibe's system prompt and tools under its compaction threshold.
+    *Do*: Start a session.
+    *Assert*: A configuration error naming the settings to change, not a tool
+    the runtime cannot offer.
+    """
+    # Prepare
+    write_config("max_context_length = 16000\n")
+
+    # Do
+    with pytest.raises(AppServerResponseError) as exc_info:
+        await client.request("session/start", SessionStartParams())
+
+    # Assert
+    error = exc_info.value.error
+    assert error.code is ProtocolErrorCode.INVALID_PARAMS
+    assert error.data == {"kind": "configuration"}
+    assert error.message == (
+        "The model's compaction threshold is too small to hold Vibe's system"
+        " prompt, tools and compaction prompt. Use a model with a larger context"
+        " window, raise the model's auto_compact_threshold or max_context_length"
+        " in config.toml if the model allows it, raise the agent's"
+        " auto_compact_threshold if it sets one, or turn off MCP servers,"
+        " connectors or plugins you do not need."
     )

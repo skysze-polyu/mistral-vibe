@@ -32,6 +32,7 @@ from vibe.app_server.protocol import (
     AppServerResponseError,
     ClientCapabilities,
     ClientInfo,
+    ConnectionEnvironment,
     ProtocolError,
     SessionOptions,
     SessionReadParams,
@@ -98,6 +99,7 @@ async def connect_backend_contract_host(
     process_services: ProcessServices,
     process: HarnessProcess | None = None,
     client_info: ClientInfo | None = None,
+    environment: ConnectionEnvironment | None = None,
 ) -> BackendContractConnection:
     client_transport, server_transport = memory_transport_pair()
     harness = await create_harness_server(
@@ -115,6 +117,7 @@ async def connect_backend_contract_host(
         capabilities=capabilities,
         session_options=session_options,
         client_factory=harness.connect_client,
+        environment=environment,
     )
     return BackendContractConnection(client=client, host=host)
 
@@ -125,6 +128,7 @@ async def connect_backend_contract_client(
     capabilities: ClientCapabilities,
     process_services: ProcessServices,
     client_info: ClientInfo | None = None,
+    environment: ConnectionEnvironment | None = None,
 ) -> AppServerClient:
     client_transport, server_transport = memory_transport_pair()
     harness = await create_harness_server(
@@ -138,6 +142,7 @@ async def connect_backend_contract_client(
         await client.initialize(
             client_info or ClientInfo(name="backend-contract-test", version="0"),
             capabilities,
+            environment=environment,
         )
         await client.notify("initialized")
     except BaseException:
@@ -146,19 +151,29 @@ async def connect_backend_contract_client(
     return client
 
 
-def add_alternate_model(config_dir: Path) -> None:
-    """Add a model with the alias ``alternate`` to the user config."""
+def add_models(
+    config_dir: Path,
+    models: list[dict[str, Any]],
+    *,
+    providers: list[dict[str, Any]] | None = None,
+) -> None:
+    """Append ``models``, and the ``providers`` they may name, to the user config."""
     # GitPython's first import briefly changes the environment, which would
     # make the derivation differ by more than the model. Import it up front.
     importlib.import_module("vibe.core.git.repository")
     config_file = config_dir / "config.toml"
     config = tomllib.loads(config_file.read_text(encoding="utf-8"))
-    config["models"].append({
-        "name": "alternate-model",
-        "provider": "mistral",
-        "alias": "alternate",
-    })
+    config["providers"].extend(providers or [])
+    config["models"].extend(models)
     config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
+
+
+def add_alternate_model(config_dir: Path) -> None:
+    """Add a model with the alias ``alternate`` to the user config."""
+    add_models(
+        config_dir,
+        [{"name": "alternate-model", "provider": "mistral", "alias": "alternate"}],
+    )
 
 
 async def read_session(client: AppServerClient, session_id: str) -> SessionReadResponse:
@@ -384,12 +399,16 @@ def backend_contract_mistral_response() -> Callable[..., httpx.Response]:
 @pytest.fixture
 def backend_contract_gated_mistral_response() -> Callable[..., httpx.Response]:
     def build(
-        content: str, *, started: asyncio.Event, release: asyncio.Event
+        content: str,
+        *,
+        started: asyncio.Event,
+        release: asyncio.Event,
+        tool_calls: list[dict[str, Any]] | None = None,
     ) -> httpx.Response:
         return httpx.Response(
             200,
             stream=_GatedSSEStream(
-                mistral_sse_payload(content, tool_calls=None), started, release
+                mistral_sse_payload(content, tool_calls=tool_calls), started, release
             ),
             headers={"Content-Type": "text/event-stream"},
         )

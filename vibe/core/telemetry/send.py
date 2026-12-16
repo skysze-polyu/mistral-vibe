@@ -13,6 +13,7 @@ import httpx2
 
 from vibe import __version__
 from vibe.core.config import ProviderConfig, VibeConfigSchema
+from vibe.core.config._external_monitoring import is_external_monitoring_disabled
 from vibe.core.config.admin_config import AdminConfigOutcome
 from vibe.core.platform_auth import (
     AuthTelemetry,
@@ -36,6 +37,7 @@ from vibe.core.telemetry.types import (
     LaunchContext,
     TelemetryCallType,
 )
+from vibe.core.utils.shell import ManualShellEnvironment
 from vibe.observability.logging import logger
 from vibe.utils.api_keys import resolve_api_key
 from vibe.utils.http import (
@@ -48,6 +50,7 @@ from vibe.utils.http import (
 if TYPE_CHECKING:
     from vibe.core.experiments.active import ExperimentSurface
     from vibe.core.experiments.models import ExperimentAttributes
+    from vibe.core.skills.models import SkillSource
 
 _DEFAULT_TELEMETRY_BASE_URL = "https://api.mistral.ai"
 _DATALAKE_EVENTS_PATH = "/v1/datalake/events"
@@ -64,6 +67,8 @@ type AgentModeTrigger = Literal["user", "org_policy", "agent_unavailable"]
 
 type DrivePathForm = Literal["backslash", "forward_slash", "git_bash"]
 type ShellRepeatKind = Literal["exact", "path_respelled"]
+type ManualShellStatus = Literal["success", "error", "cancelled"]
+type ManualShellErrorType = Literal["nonzero_exit", "timeout", "execution_error"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +93,15 @@ class ShellCallQuality:
     is_output_empty: bool | None
     is_exit_nonzero: bool | None
     repeat_kind: ShellRepeatKind | None
+
+
+@dataclass(frozen=True, slots=True)
+class SkillCounts:
+    """``load_failures`` counts one per file and problem, as /skills lists them."""
+
+    loaded: int
+    load_failures: int
+    by_source: Mapping[str, int]
 
 
 type ConfigValue = bool | int | float | str | None
@@ -266,6 +280,8 @@ def send_unified_tool_call_finished(  # noqa: PLR0913
     grant_scope_kind: str | None = None,
     session_id: str | None = None,
     parent_session_id: str | None = None,
+    skill_source: SkillSource | None = None,
+    skill_id: str | None = None,
 ) -> None:
     """Record a terminal Unified tool call, excluding subagent operations.
 
@@ -279,7 +295,8 @@ def send_unified_tool_call_finished(  # noqa: PLR0913
     ``grant_scope_kind`` which kind of remembered answer let it run
     (``GrantScopeKind`` values, comma-joined when several; ``exact_call`` when
     the Runtime remembered the exact call): enums only, never the call's
-    arguments.
+    arguments. A skill load also names how the skill was installed and, for a
+    shared skill, its registry id; never the skill's name.
     """
     payload: dict[str, Any] = {
         "tool_name": tool_name,
@@ -308,6 +325,10 @@ def send_unified_tool_call_finished(  # noqa: PLR0913
             "is_exit_nonzero": shell_call.is_exit_nonzero,
             "repeat_kind": shell_call.repeat_kind,
         }
+    if skill_source is not None:
+        payload["skill_source"] = skill_source.value
+    if skill_id is not None:
+        payload["skill_id"] = skill_id
     if session_id is not None:
         payload["session_id"] = session_id
         payload["parent_session_id"] = parent_session_id
@@ -350,6 +371,8 @@ class TelemetryClient:  # noqa: PLR0904 - one typed send_* method per event
         return mistral_credentials(self._config_getter(), self._credentials)
 
     def _is_enabled(self) -> bool:
+        if is_external_monitoring_disabled():
+            return False
         try:
             return self._config_getter().enable_telemetry
         except Exception:
@@ -556,7 +579,7 @@ class TelemetryClient:  # noqa: PLR0904 - one typed send_* method per event
     def send_new_session(
         self,
         has_agents_md: bool,
-        nb_skills: int,
+        skills: SkillCounts,
         nb_mcp_servers: int,
         nb_models: int,
         *,
@@ -570,7 +593,12 @@ class TelemetryClient:  # noqa: PLR0904 - one typed send_* method per event
         lc = self._launch_context
         payload = {
             "has_agents_md": has_agents_md,
-            "nb_skills": nb_skills,
+            "nb_skills": skills.loaded,
+            "nb_skill_load_failures": skills.load_failures,
+            **{
+                f"nb_skills_{source}": count
+                for source, count in skills.by_source.items()
+            },
             "nb_mcp_servers": nb_mcp_servers,
             "nb_models": nb_models,
             "has_outside_workdir_deny": has_outside_workdir_deny,
@@ -853,3 +881,28 @@ class TelemetryClient:  # noqa: PLR0904 - one typed send_* method per event
             {"rating": rating, "version": __version__, "model": model},
             correlation_id=self.last_correlation_id,
         )
+
+    def send_manual_shell_done(
+        self,
+        *,
+        status: ManualShellStatus,
+        is_exit_nonzero: bool | None,
+        command_environment: ManualShellEnvironment,
+        duration_ms: int,
+        error_type: ManualShellErrorType | None = None,
+    ) -> None:
+        """Record one human-initiated `!` shell command at terminal settlement.
+
+        Carries closed enums and timing only: never command text, stdout/stderr,
+        working directory, or error messages.
+        """
+        payload: dict[str, Any] = {
+            "command_kind": "manual_shell",
+            "status": status,
+            "is_exit_nonzero": is_exit_nonzero,
+            "command_environment": command_environment,
+            "duration_ms": duration_ms,
+        }
+        if error_type is not None:
+            payload["error_type"] = error_type
+        self.send_telemetry_event("vibe.command.done", payload)

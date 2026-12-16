@@ -1,13 +1,12 @@
 //! vibe-rs: the Vibe TUI over the app-server JSON-RPC protocol.
 
 use anyhow::{Context, Result};
-use clap::Parser;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use vibe_rs::app::App;
-use vibe_rs::cli::{rewrite_update_argv, workdir_to_string, Cli};
+use vibe_rs::cli::{rewrite_update_argv, workdir_to_string};
 use vibe_rs::headless;
 use vibe_rs::headless_prompt;
 use vibe_rs::observability::logging;
@@ -51,7 +50,10 @@ async fn run(
     // it the whole argv — the rewrite looks at the element after the program.
     // A bad argument is a usage error, exit 1: 2 means an infrastructure
     // failure in headless mode. Help and version keep clap's exit.
-    let mut cli = match Cli::try_parse_from(rewrite_update_argv(std::env::args_os().collect())) {
+    let args = rewrite_update_argv(std::env::args_os().collect());
+    let shared_commands = vibe_rs::cli::may_name_shared_command(&args)
+        && vibe_rs::shared_server::command::commands_apply();
+    let mut cli = match vibe_rs::cli::try_parse(args, shared_commands) {
         Ok(cli) => cli,
         Err(error) if error.use_stderr() => {
             let _ = error.print();
@@ -59,6 +61,20 @@ async fn run(
         }
         Err(error) => error.exit(),
     };
+    if let Some(vibe_rs::cli::CliCommand::Status { .. } | vibe_rs::cli::CliCommand::Stop { .. }) =
+        &cli.command
+    {
+        // They read the registry only, so they run before the workdir is looked at: a deleted
+        // current directory or a `VIBE_CWD` that is not a directory does not stop them.
+        logging::init_file_logging(logging::log_file().as_deref());
+        vibe_rs::credentials::dotenv::load_dotenv_values();
+        return Ok(match &cli.command {
+            Some(vibe_rs::cli::CliCommand::Stop { yes, force, .. }) => {
+                vibe_rs::shared_server::command::run_stop(*yes, *force).await
+            }
+            _ => vibe_rs::shared_server::command::run_status().await,
+        });
+    }
     let acp_setup = vibe_rs::startup::init_entrypoint(cli.setup);
     // Resolve the headless paths right after parse, before --workdir changes
     // directory, so relative paths name what the caller meant.
@@ -139,6 +155,9 @@ async fn run(
     if let Some(vibe_rs::cli::CliCommand::Config { command }) = &cli.command {
         return Ok(vibe_rs::config_command::run(command, launch).await);
     }
+    if matches!(cli.command, Some(vibe_rs::cli::CliCommand::Logout)) {
+        return Ok(vibe_rs::logout_command::run(launch).await);
+    }
     if let Some(vibe_rs::cli::CliCommand::RunServer {
         max_runs,
         runs_per_app_server,
@@ -166,6 +185,8 @@ async fn run(
     // `echo hi | vibe` feeds the TUI initial prompt while /dev/tty (which
     // crossterm reads for events) keeps terminal input interactive.
     // A given prompt skips the read: a caller may hold stdin open without EOF (Modal's exec does).
+    // Read before the piped prompt: once drained, stdin points back at the terminal.
+    let stdin_was_terminal = std::io::IsTerminal::is_terminal(&std::io::stdin());
     let stdin_prompt = if cli.prompt_given() {
         None
     } else {
@@ -321,22 +342,12 @@ async fn run(
     // The index starts only from a warm cache that enables it; a cold start
     // defers to the Ready event's authoritative config. The env check is a
     // read-only shortcut so a single-run opt-out never pays for a build.
-    let launch_index = !show_unready_config
+    let start_index = !show_unready_config
         && startup_config.enable_file_autocomplete
         && !vibe_rs::utils::file_index::env_opt_out();
-    app.completion.files = if launch_index {
-        vibe_rs::utils::file_index::FileIndexHandle::start(
-            index_root.unwrap_or_default(),
-            startup_config.file_watcher_for_autocomplete,
-        )
-    } else {
-        match index_root {
-            Some(root) => vibe_rs::utils::file_index::FileIndexHandle::parked(root),
-            None => vibe_rs::utils::file_index::FileIndexHandle::default(),
-        }
-    };
+    app.completion.files = vibe_rs::cwd::launch_index(index_root, &startup_config, start_index);
     app.terminal_notifier
-        .enable_program_reports(vibe_rs::program_status::supported());
+        .enable_program_reports(vibe_rs::program_status::reports_enabled());
     app.program_resume
         .configure(resume_token, vibe_rs::program_resume::supported());
     // Hold the positional prompt until startup converges. An empty positional
@@ -352,6 +363,9 @@ async fn run(
     // any server session exists), and no session is ever opened, so the
     // trust gate never fires for it either.
     app.session.cwd = Some(cwd_text.clone());
+    let launch_cwd = invocation_cwd.and_then(|cwd| cwd.to_str().map(str::to_owned));
+    let stdout_tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
+    app.terminal_cwd.start(&cwd_text, launch_cwd, stdout_tty);
     app.session.startup_resume = startup_resume;
     app.completion.skills = startup_config.skills.clone();
     agents::show_startup_agents(&mut app, &startup_config);
@@ -373,7 +387,8 @@ async fn run(
     // gate, then prints and exits without a session, so the run ends here.
     if cli.setup {
         let code = setup::rounds::setup_round(
-            &mut terminal,
+            terminal,
+            terminal_guard,
             &mut app,
             &mut input,
             &mut shutdown,
@@ -381,8 +396,6 @@ async fn run(
             &mut timings,
         )
         .await?;
-        drop(terminal_guard);
-        terminal::release(terminal);
         setup::exit::exit_flushes(&history_flush, &timings);
         return Ok(code);
     }
@@ -410,7 +423,8 @@ async fn run(
     }
 
     let mut retry_version: Option<Option<String>> = None;
-    let (client, child, notifications, crash_rx, ready_tx, ready_rx, trust_tx, mut replay) =
+    let mut held_input = Vec::new();
+    let (client, server, notifications, crash_rx, ready_tx, ready_rx, trust_tx, mut replay) =
         match early {
             Some(early) => {
                 // The gate's handshake consumed its ready channel's sender;
@@ -420,7 +434,7 @@ async fn run(
                 drop(early.ready);
                 (
                     early.client,
-                    early.child,
+                    vibe_rs::server::ServerHandle::Process(early.child),
                     early.notifications,
                     early.crash_rx,
                     ready_tx,
@@ -436,7 +450,8 @@ async fn run(
                 // hands the same booted child back for the handshake's
                 // retry on it (below).
                 match setup::preloop::round(
-                    &mut terminal,
+                    terminal,
+                    terminal_guard,
                     &mut app,
                     &mut input,
                     &mut shutdown,
@@ -446,12 +461,12 @@ async fn run(
                 .await?
                 {
                     setup::preloop::PreloopEnd::Exit(code) => {
-                        drop(terminal_guard);
-                        terminal::release(terminal);
                         setup::exit::exit_flushes(&history_flush, &timings);
                         return Ok(code);
                     }
                     setup::preloop::PreloopEnd::Booted(booted) => {
+                        terminal = booted.terminal;
+                        terminal_guard = booted.terminal_guard;
                         // The round's continue-anyway warnings are owed on
                         // the real terminal before the loop repaints.
                         if let Some(message) = booted.warning {
@@ -465,7 +480,7 @@ async fn run(
                         let (ready_tx, ready_rx) = mpsc::channel::<StartupEvent>(1);
                         (
                             booted.client,
-                            booted.child,
+                            vibe_rs::server::ServerHandle::Process(booted.child),
                             booted.notifications,
                             booted.crash_rx,
                             ready_tx,
@@ -477,16 +492,52 @@ async fn run(
                 }
             }
             None => {
-                let (client, child, notifications, crash_rx) =
-                    match vibe_rs::server::Client::spawn(launch.clone()).await {
-                        Ok(spawned) => spawned,
-                        Err(error) => {
-                            vibe_rs::startup::failure::log_spawn(&error);
-                            return Err(error.context("spawn app-server"));
-                        }
-                    };
+                // The shared app server when the flag and its gates hold (ADR 0023), else a private child.
+                // Its connect can last the shared server's whole boot, so it runs behind the
+                // drawn frame: the loading animation moves, Ctrl+C quits, other input waits.
+                let start =
+                    vibe_rs::shared_server::start_server(&launch, &cwd_text, stdin_was_terminal);
+                let waited = vibe_rs::startup::frame_wait::behind_first_frame(
+                    start,
+                    &mut input,
+                    shutdown.wait(),
+                    || {
+                        app.view.pulse_frame = app.view.pulse_frame.wrapping_add(1);
+                        app.view.loading.tick();
+                        terminal::draw(&mut terminal, &mut app)
+                    },
+                )
+                .await?;
+                let started = match waited {
+                    vibe_rs::startup::frame_wait::Waited::Done { value, held } => {
+                        held_input = held;
+                        value?
+                    }
+                    vibe_rs::startup::frame_wait::Waited::Quit(reason) => {
+                        // The loop's own quit teardown: nothing has a session to stop yet.
+                        let _paused = event_loop::release_terminal(
+                            &mut app,
+                            &mut input,
+                            &input_reader,
+                            terminal_guard,
+                            terminal,
+                            Some(reason),
+                        )
+                        .await;
+                        setup::exit::exit_flushes(&history_flush, &timings);
+                        return Ok(std::process::ExitCode::SUCCESS);
+                    }
+                };
+                let client = started.client;
+                if let Some(line) = started
+                    .shared
+                    .as_ref()
+                    .and_then(|s| s.report.fallback_line())
+                {
+                    vibe_rs::notices::warn(&mut app, &line);
+                }
+                app.session.shared_launch = started.shared;
                 timings.record("child_spawned");
-                let client = Arc::new(client);
                 // One boot task owns the ready channel end to end: it
                 // initializes the connection and runs the session
                 // handshake on the same child (the probe already said the
@@ -504,15 +555,15 @@ async fn run(
                         agent_config: interactive_agent_config.clone(),
                         start_model,
                         notifications: None,
-                        pre_initialized: None,
+                        pre_initialized: started.pre_initialized,
                         trust_already_resolved: false,
                     },
                 ));
                 (
                     client,
-                    child,
-                    notifications,
-                    crash_rx,
+                    started.server,
+                    started.notifications,
+                    started.crash_rx,
                     ready_tx,
                     ready_rx,
                     Some(trust_tx),
@@ -531,13 +582,14 @@ async fn run(
         terminal_guard,
         app,
         client,
-        child: Some(child),
+        server: Some(server),
         launch,
         config_tx,
         ready_tx,
         show_unready_config,
         sources,
         input,
+        held_input,
         input_reader,
         crash_rx,
         shutdown,

@@ -8,9 +8,8 @@ use crate::server::{
 use crate::server::{Client, RequestFailure};
 
 use super::{
-    callback_active, current_question, delivered, is_other_selected, is_submit_selected,
-    is_within_grace_period, other_option_idx, other_text, show_pending, switch_question,
-    QuestionSource,
+    current_question, delivered, is_other_selected, is_submit_selected, is_within_grace_period,
+    other_option_idx, other_text, show_pending, switch_question, QuestionSource,
 };
 use crate::app::App;
 
@@ -208,7 +207,7 @@ fn close(app: &mut App) {
 
 /// Resume the loading line once no callback waits on the user or on its answer.
 fn settle_loading(app: &mut App) {
-    if !callback_active(app) && app.approval.active.is_none() && !app.approval.has_pending() {
+    if !app.callback_waiting() {
         app.view.loading.end_action_required();
     }
 }
@@ -263,7 +262,7 @@ fn respond(app: &mut App, client: &Arc<Client>, result: UserQuestionResult) {
     });
 }
 
-/// Show a rejected answer and reopen its question; a rejected cancel or a gone callback is dropped so it cannot trap the user.
+/// Show a rejected answer and reopen its question; a rejected cancel, a gone callback or a departed session's is dropped so it cannot trap the user.
 pub fn apply_event(app: &mut App, event: Event) {
     let Err(error) = event.reply else {
         return settle_loading(app);
@@ -273,8 +272,9 @@ pub fn apply_event(app: &mut App, event: Event) {
     let Some((address, request)) = event.retry else {
         return settle_loading(app);
     };
+    let departed = app.departed_session(address.session_id.as_deref());
     let source = QuestionSource::Callback(address);
-    if delivered(app, &source) {
+    if departed || delivered(app, &source) {
         return settle_loading(app);
     }
     app.question_app.pending.push_front((source, request));

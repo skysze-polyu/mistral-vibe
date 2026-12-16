@@ -1,19 +1,29 @@
-//! What the keys do to the highlighted session: open, new, rename, archive.
+//! What the keys do to the highlighted session: open, new, rename, archive, mark unread.
 
 use std::sync::Arc;
 
 use super::requests;
+use super::Trigger;
+use crate::agents::BUILTIN_POLICY_NAMES;
 use crate::app::{App, Severity};
-use crate::server::request_error::SESSION_BUSY_MESSAGE;
+use crate::server::request_error::session_held_message;
 use crate::server::{AgentConfig, Client};
 use crate::trust_gate::{Outcome, TrustNext};
 
 const BUSY: &str = "Wait for the current turn to finish before switching sessions.";
 const CANCELLED: &str = "Cancelled: the folder is not trusted.";
+const CURRENT_UNREAD: &str = "The current session can't be marked unread.";
+const LEGACY_UNREAD: &str = "This session was saved by an older Vibe and can't be marked unread.";
 
 pub use super::answers::{apply_event, Event};
 
 /// Confirmations fade; refusals and failures stay until a key answers them once read.
+/// The refusal for a locked row, naming its holder when the shared app server labels it.
+fn held_message(app: &App, id: &str) -> Option<String> {
+    let holder = app.sessions_page.locked.get(id)?;
+    Some(session_held_message(holder.as_ref()))
+}
+
 pub(super) fn notice(app: &mut App, severity: Severity, text: &str) {
     match severity {
         Severity::Information => crate::ui::notice::show(app, severity, text, 4),
@@ -47,6 +57,31 @@ fn config_for(app: &App, cwd: Option<&str>) -> AgentConfig {
     config
 }
 
+/// The agent config a session opened from the page resumes with. Opened from the
+/// startup picker, it carries the launch flags, which were typed for this open.
+/// Opened later, the launch's approval flags stay behind (a flag from another
+/// session must not escalate this one), so the policy saved with it applies.
+fn resume_config(app: &App, cwd: Option<&str>) -> AgentConfig {
+    let mut config = config_for(app, cwd);
+    if app.sessions_page.trigger == Trigger::Startup {
+        return config;
+    }
+    config.approval_policy = None;
+    config.auto_approve = false;
+    let names_a_policy = |agent: &str| {
+        BUILTIN_POLICY_NAMES.contains(&agent)
+            || app
+                .agents
+                .policies
+                .iter()
+                .any(|policy| policy.name == agent)
+    };
+    if config.agent.as_deref().is_some_and(names_a_policy) {
+        config.agent = None;
+    }
+    config
+}
+
 /// Enter / →: open the highlighted session, after the trust gate of its folder.
 pub fn open(app: &mut App, client: &Arc<Client>) {
     let Some(session) = super::selected(app).cloned() else {
@@ -55,8 +90,8 @@ pub fn open(app: &mut App, client: &Arc<Client>) {
     if app.session.session_id.as_deref() == Some(session.id.as_str()) {
         return super::close(app, client);
     }
-    if app.sessions_page.locked.contains(&session.id) {
-        return notice(app, Severity::Warning, SESSION_BUSY_MESSAGE);
+    if let Some(message) = held_message(app, &session.id) {
+        return notice(app, Severity::Warning, &message);
     }
     if !super::idle(app) {
         return notice(app, Severity::Warning, BUSY);
@@ -170,7 +205,7 @@ fn resume(app: &mut App, client: &Arc<Client>, id: String, ticket: u64) {
         .iter()
         .find(|session| session.id == id)
         .and_then(|session| session.cwd.clone());
-    let config = config_for(app, cwd.as_deref());
+    let config = resume_config(app, cwd.as_deref());
     requests::resume(app, client, id.clone(), config, ticket);
     super::switch::start(app, id);
 }
@@ -187,12 +222,38 @@ pub fn archive(app: &mut App, client: &Arc<Client>) {
             "The current session can't be archived.",
         );
     }
-    if app.sessions_page.locked.contains(&id) {
-        return notice(app, Severity::Warning, SESSION_BUSY_MESSAGE);
+    if let Some(message) = held_message(app, &id) {
+        return notice(app, Severity::Warning, &message);
     }
     let archived = !app.sessions_page.browse.archived;
     record(app, if archived { "archive" } else { "restore" });
     requests::archive(app, client, id, archived);
+}
+
+/// `u`: mark unread, or read again. Another `u` on a session the server has
+/// not answered for yet is ignored, so the same call never goes out twice.
+pub fn toggle_unread(app: &mut App, client: &Arc<Client>) {
+    let Some(session) = super::selected(app) else {
+        return;
+    };
+    let (id, unseen) = (session.id.clone(), !session.is_unseen);
+    let legacy = session.harness.as_deref() == Some("legacy");
+    if app.session.session_id.as_deref() == Some(id.as_str()) {
+        return notice(app, Severity::Warning, CURRENT_UNREAD);
+    }
+    if let Some(message) = held_message(app, &id) {
+        return notice(app, Severity::Warning, &message);
+    }
+    if unseen && legacy {
+        return notice(app, Severity::Warning, LEGACY_UNREAD);
+    }
+    if app.sessions_page.marking.contains(&id) {
+        return;
+    }
+    record(app, if unseen { "mark_unread" } else { "mark_read" });
+    if requests::mark(app, client, id.clone(), unseen) {
+        app.sessions_page.marking.insert(id);
+    }
 }
 
 /// Enter on the rename field: save a non-empty title.

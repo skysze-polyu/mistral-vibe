@@ -7,6 +7,7 @@ from collections import defaultdict
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+import difflib
 import logging
 from pathlib import Path
 import time
@@ -22,9 +23,11 @@ from mistralai_vibe_local_harness.protocol import (
     JsonObject,
     RustEvent,
     RustFailTurnEvent,
+    RustHarnessConfig,
     RustHarnessNotification,
     RustProtocolError,
     RustRuntimeBuiltinToolCallAction,
+    RustSubagentNotificationSource,
     RustToolSucceededEvent,
     RustToolSuccessResult,
 )
@@ -48,9 +51,11 @@ from mistralai_vibe_local_harness.vibe._subagents._core_adapter import (
     CORE_AGENT_TOOL_NAMES,
     controller_action,
     core_failure,
+    core_list_configs_output,
     core_list_output,
 )
 from mistralai_vibe_local_harness.vibe._subagents._host import (
+    ChildHostClosedError,
     ChildSessionHandle,
     ChildSessionHost,
     ResolvedChildSessionBinding,
@@ -99,6 +104,7 @@ from mistralai_vibe_local_harness.vibe._subagents._models import (
     WaitTarget,
 )
 from mistralai_vibe_local_harness.vibe._subagents._notifications import (
+    ParentInputFullError,
     pending_notification,
 )
 from mistralai_vibe_local_harness.vibe._subagents._operations import (
@@ -140,13 +146,23 @@ class ParentRuntime(Protocol):
     @property
     def session_root(self) -> Path: ...
 
+    @property
+    def config(self) -> RustHarnessConfig: ...
+
     async def update_runtime_state(
         self, update: Callable[[RuntimeStateV3], RuntimeStateV3]
     ) -> None: ...
 
     async def deliver_notification(
         self, notification: RustHarnessNotification, *, caused_by_own_stop: bool
-    ) -> object: ...
+    ) -> object:
+        """Give the parent ``notification``.
+
+        Raises ``ParentInputFullError`` when the parent holds all the pending
+        input it takes until its next commit: the caller keeps the notification
+        and delivers it again once that error's event is set.
+        """
+        ...
 
     def configure_subagent_controller(self, controller: SubagentController) -> None: ...
 
@@ -206,6 +222,8 @@ class SubagentController:
         self._closed_log = ClosedSubagentLog(runtime.session_root)
         self._graph_lock = asyncio.Lock()
         self._notification_lock = asyncio.Lock()
+        self._delivery_retry: asyncio.Task[None] | None = None
+        self._delivery_retry_waiting = False
         self._turn_admission_lock = asyncio.Lock()
         self._name_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._watchers: dict[tuple[str, int], asyncio.Task[None]] = {}
@@ -380,6 +398,8 @@ class SubagentController:
     ) -> RustEvent:
         if action.call.name in DEPRECATED_RUNTIME_BUILTIN_TOOL_NAMES:
             return deprecated_tool_failure(action)
+        if action.call.name == "agents.list_configs":
+            return self._list_configs(action)
         try:
             adapted = controller_action(action)
         except ValueError as exc:
@@ -399,6 +419,15 @@ class SubagentController:
                     detail if separator else message,
                 )
         return event
+
+    def _list_configs(self, action: RustRuntimeBuiltinToolCallAction) -> RustEvent:
+        if action.call.arguments:
+            return core_failure(
+                action, "agents_invalid_arguments", "list_configs takes no arguments"
+            )
+        return _result_event(
+            action, core_list_configs_output(self._runtime.config, self._bindings)
+        )
 
     async def reconcile_actions(self, pending_action_ids: frozenset[str]) -> None:
         """Prune consumed receipts and finish effects abandoned by Core."""
@@ -798,6 +827,14 @@ class SubagentController:
         self._closing = True
         async with self._graph_changed:
             self._graph_changed.notify_all()
+        retry, self._delivery_retry = self._delivery_retry, None
+        if retry is not None:
+            if self._delivery_retry_waiting:
+                retry.cancel()
+            else:
+                await asyncio.wait({retry}, timeout=_RECORD_GRACE_SECONDS)
+                retry.cancel()
+            await asyncio.gather(retry, return_exceptions=True)
         finishing: list[asyncio.Task[None]] = []
         cancel_now: list[asyncio.Task[None]] = []
         for key, watcher in list(self._watchers.items()):
@@ -969,6 +1006,12 @@ class SubagentController:
                 self._ensure_watcher(name, child.state.active)
 
     async def deliver_pending_notifications(self) -> None:
+        """Hand the parent each queued notification, in order, while it takes them.
+
+        A parent that holds all the pending input it takes keeps the rest queued
+        here, in the durable state, and gets them as it commits what it holds.
+        Waiting for it would hold up a parent Turn that is itself waiting on this.
+        """
         async with self._notification_lock:
             while self._subagents().notifications.pending:
                 async with self._graph_lock:
@@ -977,14 +1020,22 @@ class SubagentController:
                     outcome = _pending_notification_outcome(
                         before, pending.agent_name, pending.generation
                     )
-                    stopped = isinstance(outcome, InterruptedChildTurnOutcome) and any(
+                    source = pending.notification.source
+                    stopped = (
+                        isinstance(source, RustSubagentNotificationSource)
+                        and source.status == "interrupted"
+                    ) and any(
                         stop.agent_name == pending.agent_name
                         and stop.generation == pending.generation
                         for stop in self._runtime.runtime_state.child_stops
                     )
-                await self._runtime.deliver_notification(
-                    pending.notification, caused_by_own_stop=stopped
-                )
+                try:
+                    await self._runtime.deliver_notification(
+                        pending.notification, caused_by_own_stop=stopped
+                    )
+                except ParentInputFullError as full:
+                    self._deliver_again_when(full.committed)
+                    return
                 async with self._graph_lock:
                     state = self._subagents()
                     current = state.notifications.pending[0]
@@ -1019,10 +1070,44 @@ class SubagentController:
                             pending.agent_name, pending.generation
                         ),
                     )
-                record_subagent_notification_lag(
-                    max(0, _now_milliseconds() - outcome.completed_at_unix_ms) / 1000,
-                    outcome=outcome.type,
-                )
+                # No outcome: its child took a Turn since, so the lag is not known.
+                if outcome is not None:
+                    record_subagent_notification_lag(
+                        max(0, _now_milliseconds() - outcome.completed_at_unix_ms)
+                        / 1000,
+                        outcome=outcome.type,
+                    )
+
+    def _deliver_again_when(self, committed: asyncio.Event) -> None:
+        retry = self._delivery_retry
+        if self._closing or (
+            retry is not None
+            and not retry.done()
+            and retry is not asyncio.current_task()
+        ):
+            return
+        self._delivery_retry_waiting = True
+        self._delivery_retry = asyncio.create_task(
+            self._deliver_after(committed), name="harness-subagent-notify"
+        )
+        self._delivery_retry.add_done_callback(self._delivery_retry_done)
+
+    async def _deliver_after(self, committed: asyncio.Event) -> None:
+        self._delivery_retry_waiting = True
+        try:
+            await committed.wait()
+        finally:
+            self._delivery_retry_waiting = False
+        await self.deliver_pending_notifications()
+
+    def _delivery_retry_done(self, retry: asyncio.Task[None]) -> None:
+        if retry.cancelled() or (error := retry.exception()) is None:
+            return
+        logger.error(
+            "Unified subagent notification delivery terminated unexpectedly",
+            extra={"harness_backend": "unified", "failure_code": type(error).__name__},
+            exc_info=(type(error), error, error.__traceback__),
+        )
 
     async def _dispatch(
         self,
@@ -1098,7 +1183,10 @@ class SubagentController:
                     if binding is None:
                         return error_output(
                             _unbound_agent_type_failure(
-                                request.agent_type, self._rejected_agent_types
+                                request.agent_type,
+                                self._rejected_agent_types,
+                                self._bindings,
+                                lists_configs=self._runtime.config.settings.lists_agent_configs(),
                             )
                         ), {}
                     state = self._subagents()
@@ -1862,6 +1950,7 @@ class SubagentController:
         self, agent_name: str, generation: ChildGenerationRef
     ) -> None:
         key = (agent_name, generation.generation)
+        recorded = False
         try:
             handle = await self._open_current_child(agent_name)
             self._awaiting_watchers.add(key)
@@ -1871,15 +1960,18 @@ class SubagentController:
             self._awaiting_watchers.discard(key)
             self._recording_watchers.add(key)
             await self._record_outcome(agent_name, outcome)
+            recorded = True
             await self.deliver_pending_notifications()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             self._awaiting_watchers.discard(key)
-            if self._closing:
-                # ``_open_child`` refuses new opens once ``close()`` has set
-                # ``_closing``; leave the child record as-is so resume handles
-                # it instead of recording a spurious watch failure.
+            if recorded:
+                # The Turn's outcome is durable: a later failure must not replace it.
+                raise
+            if self._closing or isinstance(exc, ChildHostClosedError):
+                # Host admission can close before the controller starts closing.
+                # In either case, leave the child for the next resume.
                 return
             self._recording_watchers.add(key)
             add_subagent_recovery_failure(
@@ -2024,6 +2116,9 @@ class SubagentController:
                         start_new_actions=False,
                         require_existing=True,
                     )
+                except ChildHostClosedError:
+                    # Abort this resume rather than registering a root on a closed host.
+                    raise
                 except Exception as exc:
                     if isinstance(child.state, RunningChild):
                         await self._skip_unrestorable_child(child, child.state, exc)
@@ -2033,7 +2128,7 @@ class SubagentController:
                     continue
                 opened.append(handle)
         except BaseException as exc:
-            if not isinstance(exc, asyncio.CancelledError):
+            if not isinstance(exc, asyncio.CancelledError | ChildHostClosedError):
                 add_subagent_recovery_failure(
                     failure_code=getattr(exc, "code", type(exc).__name__),
                     phase="child_preflight",
@@ -2295,13 +2390,35 @@ class UnsafeSubagentRecovery(Exception):
         super().__init__(message)
 
 
+# Bounds the names an unknown agent type error lists.
+_LISTED_AGENT_TYPES = 30
+
+
 def _unbound_agent_type_failure(
-    agent_type: str | None, rejected_agent_types: Mapping[str, str]
+    agent_type: str | None,
+    rejected_agent_types: Mapping[str, str],
+    bound: Iterable[str | None],
+    *,
+    lists_configs: bool,
 ) -> SubagentFailure:
     reason = rejected_agent_types.get(agent_type) if agent_type is not None else None
     if reason is None:
+        names = sorted(name for name in bound if name is not None)
+        if agent_type is None:
+            message = "A generic subagent is not available."
+        else:
+            message = f"Unknown subagent type {agent_type!r}."
+            if close := difflib.get_close_matches(agent_type, names, n=3):
+                message += f" Did you mean {', '.join(map(repr, close))}?"
+        listed = ", ".join(names[:_LISTED_AGENT_TYPES]) or "none"
+        if len(names) > _LISTED_AGENT_TYPES:
+            listed += f" and {len(names) - _LISTED_AGENT_TYPES} more"
+            if lists_configs:
+                listed += " (tools.agents.list_configs lists them all)"
         return failure(
-            "subagent_type_not_found", "Unknown subagent type", retryable=False
+            "subagent_type_not_found",
+            f"{message} Available types: {listed}",
+            retryable=False,
         )
     return failure(
         "subagent_type_rejected",
@@ -2743,7 +2860,10 @@ def _stops_after_delivery(
 
 def _pending_notification_outcome(
     state: SubagentRuntimeState, agent_name: str, generation: int
-) -> ChildTurnOutcome:
+) -> ChildTurnOutcome | None:
+    """The stored outcome of a queued notification's Turn; none once its child
+    has taken a later Turn, as the notification does not need it to be delivered.
+    """
     child = state.children[agent_name]
     outcome = _stored_outcome(child, generation)
     if outcome is not None:
@@ -2756,7 +2876,7 @@ def _pending_notification_outcome(
             and receipt_state.outcome.generation == generation
         ):
             return receipt_state.outcome
-    raise RuntimeError("pending child notification has no durable terminal outcome")
+    return None
 
 
 def _close_receipt_for_generation(

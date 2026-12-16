@@ -8,6 +8,7 @@ use crate::core::features::file_system;
 use crate::core::features::programmatic_tool_calling::{
     ProgrammaticName, TypeScriptTool, direct_tools_prompt, tool_group_inventory_prompt,
 };
+use crate::core::features::sessions;
 use crate::core::features::subagents;
 use crate::core::features::tool_discovery::{DiscoveryTool, ToolDiscovery};
 use crate::core::step_protocol::ToolDefinition;
@@ -217,15 +218,26 @@ impl AcceptedProgramGroups {
                 namespace: subagents::NAMESPACE.to_string(),
                 prompt: PromptContribution::DedicatedSection,
                 search_description: agent_search_description(
+                    &config.settings.tools.subagents,
                     &config.settings.prompts.agent_tools,
-                    config.settings.tools.subagents.can_spawn(),
-                )
-                .to_string(),
+                ),
                 connector_icon_url: configured_icon(&provided_groups, subagents::NAMESPACE),
                 tools: subagent_program_tools(
                     &config.settings.tools.subagents,
                     &config.settings.prompts.agent_tools,
                 ),
+            });
+        }
+        if config.settings.tools.sessions.is_enabled() {
+            callable.push(CallableProgramGroup {
+                namespace: sessions::NAMESPACE.to_string(),
+                prompt: PromptContribution::Listed,
+                search_description: sessions::SEARCH_DESCRIPTION.to_string(),
+                connector_icon_url: None,
+                tools: super::assembly::session_tools()
+                    .into_iter()
+                    .map(ProgramTool::from_tool_binding)
+                    .collect(),
             });
         }
 
@@ -401,7 +413,7 @@ fn subagent_program_tools(
     mode: &subagents::Mode,
     prompts: &subagents::Prompts,
 ) -> Vec<ProgramTool> {
-    subagents::tools(mode.supports_conversation_forking(), prompts)
+    subagents::tools(mode, prompts)
         .into_iter()
         .filter(|spec| mode.supports(spec.name))
         .map(|spec| ProgramTool {
@@ -441,12 +453,41 @@ fn configured_icon(groups: &[&ToolGroupDefinition], namespace: &str) -> Option<S
         .and_then(|group| group.icon_url.clone())
 }
 
-fn agent_search_description(prompts: &subagents::Prompts, can_spawn: bool) -> &str {
-    if can_spawn {
-        &prompts.search_description
-    } else {
-        &prompts.messaging_search_description
+/// The `tools.agents` description in tool search: a line only for each operation the agent has,
+/// so the model reads about no function it cannot call.
+fn agent_search_description(mode: &subagents::Mode, prompts: &subagents::Prompts) -> String {
+    use subagents::ToolName;
+
+    if !mode.can_spawn() {
+        return prompts.messaging_search_description.clone();
     }
+    let spawn = if mode.can_list_configs() {
+        &prompts.search_spawn_with_list_configs
+    } else {
+        &prompts.search_spawn
+    };
+    let lines: [&[(ToolName, &String)]; 4] = [
+        &[(ToolName::Spawn, spawn)],
+        &[(ToolName::SendMessage, &prompts.search_send_message)],
+        &[(ToolName::Interrupt, &prompts.search_interrupt)],
+        &[
+            (ToolName::List, &prompts.search_list),
+            (ToolName::ListConfigs, &prompts.search_list_configs),
+        ],
+    ];
+    let mut description = prompts.search_description.clone();
+    for line in lines {
+        let parts = line
+            .iter()
+            .filter(|(operation, _)| mode.supports(*operation))
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>();
+        if !parts.is_empty() {
+            description.push_str("\n- ");
+            description.push_str(&parts.join(" "));
+        }
+    }
+    description
 }
 
 fn search_description(

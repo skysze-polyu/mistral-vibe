@@ -4,7 +4,8 @@ The new-session picker reads models through ``config/read`` and modes through
 ``agents/list``, both without a session. With nothing cached for the API key
 (first launch, a key change, an expired entry), the read fetches the org
 config, the GrowthBook eval and the model catalog, waits for them within each
-fetch's limit, and answers with what they returned.
+fetch's limit, and answers with what they returned. ``skills/list`` is the
+exception: the slash menu waits on it, so it answers from what is cached.
 """
 
 from __future__ import annotations
@@ -32,7 +33,10 @@ from vibe.app_server._admin_config import OrgConfigSource
 from vibe.app_server._connection_protocol import ClientInfo
 from vibe.app_server._dispatch import DispatchResult, RequestFailure
 from vibe.app_server._host import HostRequestHandler
-from vibe.app_server._org_config_service import ORG_CONFIG_POLICY
+from vibe.app_server._org_config_service import (
+    ORG_CONFIG_OPEN_REFRESH_AFTER_S,
+    ORG_CONFIG_POLICY,
+)
 from vibe.app_server._process_services import ProcessServices
 import vibe.app_server._runtime as runtime_module
 from vibe.app_server._session_backend_port import SessionBackendHost
@@ -45,6 +49,8 @@ from vibe.app_server.protocol import (
     EmptyResponse,
     SessionHistoryListParams,
     SessionOptions,
+    SkillsListParams,
+    SkillsListResponse,
 )
 from vibe.app_server.server import AppServer
 from vibe.app_server.transport import memory_transport_pair
@@ -557,6 +563,47 @@ async def test_hanging_endpoints_answer_local_defaults_within_each_limit(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("remote_config_enabled")
+async def test_skill_list_answers_without_waiting_for_remote_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    org_server: FakeOrgConfigServer,
+) -> None:
+    """The slash menu waits on this list: it answers from what is cached."""
+    remote = _Remote(monkeypatch, org_server, hang=True)
+    skill = tmp_path / ".vibe" / "skills" / "code-review" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text(
+        "---\nname: code-review\ndescription: Review a diff.\n---\n\nReview.\n",
+        encoding="utf-8",
+    )
+    handler = HostRequestHandler(
+        HarnessFilesManager(sources=("user", "project")),
+        org_config=process_services.org_config,
+        worktrees=process_services.worktrees,
+        experiments=process_services.experiments,
+        model_catalog=process_services.model_catalog,
+        session_configs=process_services.session_configs,
+    )
+
+    result = await handler.dispatch(
+        "skills/list",
+        SkillsListParams(cwd=str(tmp_path), trust_workspace=True).model_dump(
+            mode="json", by_alias=True
+        ),
+        client_info=_CLIENT,
+    )
+    # Let a fetch started as a background task run before counting calls.
+    await asyncio.sleep(0)
+    remote.release.set()
+
+    skills = cast(SkillsListResponse, result.response).skills
+    assert "code-review" in {skill.name for skill in skills}
+    assert remote.calls == {"org": 0, "eval": 0, "catalog": 0}
+
+
+@pytest.mark.asyncio
 async def test_a_self_hosted_read_never_asks_growthbook(
     monkeypatch: pytest.MonkeyPatch,
     process_services: ProcessServices,
@@ -632,6 +679,47 @@ async def test_concurrent_reads_share_one_fetch(
 
     assert remote.calls == {"org": 1, "eval": 1, "catalog": 1}
     assert [view.config.default_approval_policy for view in views] == ["ask", "ask"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("remote_config_enabled")
+async def test_a_read_refreshes_an_org_config_held_over_a_minute(
+    monkeypatch: pytest.MonkeyPatch,
+    org_server: FakeOrgConfigServer,
+    model_catalog_server: FakeModelCatalogServer,
+) -> None:
+    # A draft session's picker: the admin drops a setting, and a read a minute
+    # later starts the refresh; the client's next read, which `config/changed`
+    # asks for, answers without it.
+    now = [time.time()]
+    services = fake_process_services(
+        org_server,
+        policy=replace(ORG_CONFIG_POLICY, fetch_timeout_s=_ORG_LIMIT),
+        first_wait_s=_ORG_LIMIT,
+        model_catalog_server=model_catalog_server,
+        clock=lambda: now[0],
+    )
+    remote = _Remote(monkeypatch, org_server)
+    handler = _handler(process_services=services)
+    changed = asyncio.Event()
+    services.config_changes.subscribe(changed.set)
+    assert (await _read_config(handler)).config.default_approval_policy == "ask"
+    changed.clear()
+
+    remote.org_toml = ""
+    now[0] += ORG_CONFIG_OPEN_REFRESH_AFTER_S - 1
+    await _read_config(handler)
+    assert remote.calls["org"] == 1
+
+    now[0] += 2
+    stale = (await _read_config(handler)).config
+    await asyncio.wait_for(changed.wait(), timeout=_ORG_LIMIT)
+    fresh = (await _read_config(handler)).config
+
+    assert stale.default_approval_policy == "ask"
+    assert fresh.default_approval_policy != "ask"
+    assert remote.calls["org"] == 2
+    await services.close()
 
 
 @pytest.mark.asyncio
@@ -869,8 +957,9 @@ class _RecordingHost(HostRequestHandler):
         client_info: ClientInfo | None = None,
         supported_plugin_parts: Any = frozenset(),
         on_auth_mechanism_selected: Any = None,
+        desktop_credentials: bool = False,
     ) -> DispatchResult:
-        del supported_plugin_parts, on_auth_mechanism_selected
+        del supported_plugin_parts, on_auth_mechanism_selected, desktop_credentials
         self.dispatched.append((method, session_id, client_info))
         return DispatchResult(EmptyResponse())
 

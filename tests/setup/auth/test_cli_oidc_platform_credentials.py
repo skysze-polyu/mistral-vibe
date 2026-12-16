@@ -16,8 +16,9 @@ from vibe.core.platform_auth import (
 )
 from vibe.setup.auth._cli_oidc_platform_credentials import (
     CliOidcPlatformCredentialProvider,
+    destination_allowed,
 )
-from vibe.setup.auth._oidc_config import OidcError
+from vibe.setup.auth._oidc_config import OidcConfig, OidcError
 from vibe.setup.auth._oidc_credentials import OidcTokens, bump_oidc_slot_generation
 from vibe.setup.auth._oidc_tenant import (
     OidcTenant,
@@ -107,6 +108,14 @@ async def test_principal_survives_token_rotation_but_not_a_user_change(tokens):
         "https://evil.example/v1",
         "http://api.mistral.ai/v1",
         "https://api.mistral.ai:8443/v1",
+        "https://api.ap.mistral.ai/v1",
+        "https://api.acme.mistral.ai/v1",
+        "https://api.custom.example/v1",
+        "https://api.eu.globalaegis.net/v1",
+        "http://api.eu.mistral.ai/v1",
+        "https://api.eu.mistral.ai:8443/v1",
+        "http://api.us.mistral.ai/v1",
+        "https://api.us.mistral.ai:8443/v1",
     ],
 )
 async def test_untrusted_destination_never_reads_a_token(tokens, url):
@@ -123,9 +132,82 @@ async def test_untrusted_destination_never_reads_a_token(tokens, url):
 @pytest.mark.asyncio
 async def test_web_origins_and_websocket_audience_are_trusted(tokens):
     provider, _ = _provider(tokens)
-    for url in ("https://chat.mistral.ai", "https://console.mistral.ai/api"):
+    for url in (
+        "https://chat.mistral.ai",
+        "https://console.mistral.ai/api",
+        "https://api.eu.mistral.ai/v1",
+        "https://api.us.mistral.ai/v1",
+    ):
         target = PlatformCredentialTarget(base_url=url)
-        assert isinstance(await provider.resolve(target), PlatformCredentialSnapshot)
+        resolved = await provider.resolve(target)
+        assert isinstance(resolved, PlatformCredentialSnapshot)
+        assert resolved.headers == {
+            "Authorization": f"Bearer {tokens.id_token.get_secret_value()}",
+            "x-external-organization-id": "test-org",
+        }
+
+
+def test_destination_allowed_handles_regional_hosts_and_audience_overrides(monkeypatch):
+    prod_config = OidcConfig.from_env(require_flag=False)
+    for allowed_url in (
+        "https://api.eu.mistral.ai",
+        "https://api.eu.mistral.ai/",
+        "https://api.eu.mistral.ai/v1",
+        "https://api.eu.mistral.ai/v1/chat/completions",
+        "https://api.eu.mistral.ai:443/v1",
+        "HTTPS://API.EU.MISTRAL.AI:443/v1",
+        "wss://api.eu.mistral.ai/v1/realtime",
+        "wss://api.eu.mistral.ai:443/v1/realtime",
+        "https://api.us.mistral.ai",
+        "https://api.us.mistral.ai/",
+        "https://api.us.mistral.ai/v1",
+        "https://api.us.mistral.ai/v1/chat/completions",
+        "https://api.us.mistral.ai:443/v1",
+        "HTTPS://API.US.MISTRAL.AI:443/v1",
+        "wss://api.us.mistral.ai/v1/realtime",
+        "wss://api.us.mistral.ai:443/v1/realtime",
+    ):
+        assert destination_allowed(prod_config, allowed_url) is True
+
+    for disallowed_url in (
+        "https://api.ap.mistral.ai/v1",
+        "https://api.acme.mistral.ai/v1",
+        "https://api.custom.example/v1",
+        "https://api.eu.globalaegis.net/v1",
+        "ws://api.eu.mistral.ai/v1/realtime",
+        "ws://api.us.mistral.ai/v1/realtime",
+        "https://user:pass@api.eu.mistral.ai/v1",
+        "https://user:pass@api.us.mistral.ai/v1",
+        "https://@api.eu.mistral.ai/v1",
+        "https://evil.example\\@api.eu.mistral.ai/v1",
+        "https://api.eu.mistral.ai\n/v1",
+        "https://api.eu.mistral.ai:99999/v1",
+        "https://[::1/v1",
+    ):
+        assert destination_allowed(prod_config, disallowed_url) is False
+
+    # Explicit custom VIBE_CLI_OIDC_AUDIENCE must not inherit prod regional or web origins.
+    monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", "https://api.custom.example")
+    custom_config = OidcConfig.from_env(require_flag=False)
+    assert destination_allowed(custom_config, "https://api.custom.example/v1") is True
+    assert destination_allowed(custom_config, "https://api.eu.mistral.ai/v1") is False
+    assert destination_allowed(custom_config, "https://api.us.mistral.ai/v1") is False
+    assert destination_allowed(custom_config, "https://chat.mistral.ai/api") is False
+    assert destination_allowed(custom_config, "https://console.mistral.ai/api") is False
+
+    # Staging issuer allows staging EU origin and rejects staging US and prod regional origins.
+    monkeypatch.delenv("VIBE_CLI_OIDC_AUDIENCE")
+    monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://auth.globalaegis.net")
+    staging_config = OidcConfig.from_env(require_flag=False)
+    assert (
+        destination_allowed(staging_config, "https://api.eu.globalaegis.net/v1") is True
+    )
+    assert (
+        destination_allowed(staging_config, "https://api.us.globalaegis.net/v1")
+        is False
+    )
+    assert destination_allowed(staging_config, "https://api.eu.mistral.ai/v1") is False
+    assert destination_allowed(staging_config, "https://api.us.mistral.ai/v1") is False
 
 
 @pytest.mark.asyncio
@@ -344,7 +426,7 @@ async def test_refresh_and_resolve_continue_after_rollout_flag_is_disabled(
     must not break credential resolution or token refresh.
     """
     provider, _ = _provider(tokens, refresh_succeeds=True)
-    monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED", raising=False)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
 
     sent = await provider.resolve(API)
     assert isinstance(sent, PlatformCredentialSnapshot)
@@ -1233,3 +1315,145 @@ async def test_pending_refresh_is_scoped_per_target(tokens):
     assert await provider.resolve(API) == PlatformCredentialRequired(
         reason="rejected", observed_revision=snap.revision
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "env_vars",
+    [
+        {"VIBE_CLI_OIDC_ORGANIZATION_ID": "env-org"},
+        {"VIBE_CLI_OIDC_WORKSPACE_ID": "env-ws"},
+        {
+            "VIBE_CLI_OIDC_ORGANIZATION_ID": "env-org",
+            "VIBE_CLI_OIDC_WORKSPACE_ID": "env-ws",
+        },
+    ],
+)
+async def test_env_override_does_not_overwrite_persisted_tenant(
+    monkeypatch, tokens, env_vars
+):
+    from vibe.setup.auth._oidc_credentials import OidcTenant as StoredOidcTenant
+
+    monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID", raising=False)
+    monkeypatch.delenv("VIBE_CLI_OIDC_WORKSPACE_ID", raising=False)
+    for k, v in env_vars.items():
+        monkeypatch.setenv(k, v)
+
+    existing = StoredOidcTenant(
+        selection="", organization_id="persisted-org", workspace_id="persisted-ws"
+    )
+    stored = tokens.model_copy(update={"tenant": existing})
+    saved: list[StoredOidcTenant] = []
+    discover = AsyncMock(return_value=OidcTenant("discovered-org", "env-ws"))
+    provider = CliOidcPlatformCredentialProvider(
+        OidcTenantResolver(discover),
+        id_token=lambda: stored.id_token.get_secret_value(),
+        stored_tokens=lambda: stored,
+        save_tenant=lambda _t, tenant, _gen: saved.append(tenant),
+    )
+
+    resolved = await provider.resolve(API)
+    assert isinstance(resolved, PlatformCredentialSnapshot)
+    assert saved == []
+    assert stored.tenant == existing
+
+
+def test_save_tenant_bump_session_generation_advances_session_generation(monkeypatch):
+    import time
+
+    from pydantic import SecretStr
+
+    from vibe.setup.auth._oidc_credentials import (
+        OidcCredentialStore,
+        OidcTenant as StoredOidcTenant,
+        OidcTokens,
+        oidc_session_generation,
+    )
+
+    monkeypatch.setenv("VIBE_TOKEN_STORE", "memory")
+    fresh_tokens = OidcTokens(
+        issuer="https://auth.mistral.ai",
+        client_id="client-id",
+        audience="https://api.mistral.ai",
+        subject="user",
+        access_token=SecretStr("access-secret"),
+        refresh_token=SecretStr("refresh-secret"),
+        id_token=SecretStr("id-token"),
+        id_token_expires_at=time.time() + 3600,
+        expires_at=time.time() + 3600,
+    )
+    store = OidcCredentialStore()
+    store._save_locked(fresh_tokens)
+    before = oidc_session_generation()
+
+    assert (
+        store.save_tenant(
+            fresh_tokens,
+            StoredOidcTenant(
+                selection="", organization_id="org-1", workspace_id="ws-1"
+            ),
+        )
+        is True
+    )
+    assert oidc_session_generation() == before
+
+    assert (
+        store.save_tenant(
+            fresh_tokens,
+            StoredOidcTenant(
+                selection="", organization_id="org-2", workspace_id="ws-2"
+            ),
+            bump_session_generation=True,
+        )
+        is True
+    )
+    assert oidc_session_generation() == before + 1
+    reloaded = store._reload()
+    assert reloaded is not None
+    assert reloaded.tenant == StoredOidcTenant(
+        selection="", organization_id="org-2", workspace_id="ws-2"
+    )
+    store._clear_locked()
+    assert (
+        store.save_tenant(
+            fresh_tokens,
+            StoredOidcTenant(
+                selection="", organization_id="org-3", workspace_id="ws-3"
+            ),
+            bump_session_generation=True,
+        )
+        is False
+    )
+
+
+@pytest.mark.asyncio
+async def test_tenant_switch_during_discovery_returns_transient_instead_of_reauth(
+    monkeypatch, tokens
+):
+    from vibe.setup.auth._oidc_credentials import (
+        OidcTenant as StoredOidcTenant,
+        bump_oidc_slot_generation,
+    )
+
+    monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID", raising=False)
+    monkeypatch.delenv("VIBE_CLI_OIDC_WORKSPACE_ID", raising=False)
+    current = [tokens]
+
+    async def discover(_aud: str, _tok: str, _ws: str) -> OidcTenant:
+        # Simulate explicit tenant switch on the same session while discovery ran.
+        current[0] = current[0].model_copy(
+            update={
+                "tenant": StoredOidcTenant(
+                    selection="", organization_id="org-new", workspace_id="ws-new"
+                )
+            }
+        )
+        bump_oidc_slot_generation()
+        return OidcTenant("org-old", "ws-old")
+
+    provider = CliOidcPlatformCredentialProvider(
+        OidcTenantResolver(discover),
+        id_token=lambda: current[0].id_token.get_secret_value(),
+        stored_tokens=lambda: current[0],
+    )
+    assert await provider.resolve(API) == PlatformCredentialRequired(reason="transient")

@@ -1,8 +1,12 @@
 from __future__ import annotations
 
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
+from vibe.core.session.artifacts import PullRequestLifecycleState
 from vibe.core.telemetry.send import (
+    ManualShellEnvironment,
+    ManualShellErrorType,
+    ManualShellStatus,
     ShellCallQuality,
     SubagentOperation,
     SubagentOutcome,
@@ -13,7 +17,17 @@ from vibe.core.telemetry.send import (
 )
 from vibe.core.telemetry.types import AttachmentKind, TelemetryCallType
 
-__all__ = ["SessionTelemetry"]
+if TYPE_CHECKING:
+    from vibe.core.skills.models import SkillSource
+    from vibe.core.subscriptions.models import GuardVerdict
+
+__all__ = ["AutoFixPauseReason", "SessionTelemetry"]
+
+# Not the stored ``PauseReason``: a stall and the wake-turn limit both store
+# ``budget_exhausted``, and the older budget's data keeps that name.
+type AutoFixPauseReason = Literal[
+    "stalled", "wake_limit", "checkout_mismatch", "superseded"
+]
 
 
 class SessionTelemetry:
@@ -133,6 +147,8 @@ class SessionTelemetry:
         model: str | None = None,
         session_id: str | None = None,
         parent_session_id: str | None = None,
+        skill_source: SkillSource | None = None,
+        skill_id: str | None = None,
     ) -> None:
         send_unified_tool_call_finished(
             self._client,
@@ -155,6 +171,8 @@ class SessionTelemetry:
             grant_scope_kind=grant_scope_kind,
             session_id=session_id,
             parent_session_id=parent_session_id,
+            skill_source=skill_source,
+            skill_id=skill_id,
         )
 
     def record_subagent_tool_call_finished(
@@ -208,11 +226,11 @@ class SessionTelemetry:
         self,
         *,
         provider: Literal["github", "gitlab"],
-        cli_source: Literal["system", "bundled", "none"],
+        cli_source: Literal["system", "bundled", "none", "tool"],
         command_matched: bool,
         message_id: str | None = None,
     ) -> None:
-        """A ``gh pr create`` / ``glab mr create`` command was intercepted."""
+        """A PR/MR creation command or tool call was intercepted."""
         self._client.send_telemetry_event(
             "vibe.artifact_detected",
             {
@@ -232,15 +250,23 @@ class SessionTelemetry:
         repo_id_resolved: bool,
         has_title: bool,
         message_id: str | None = None,
-        source: Literal["detected", "discovered"] = "detected",
+        source: Literal[
+            "detected",
+            "checked_out",
+            "opened_in_worktree",
+            "attached",
+            "agent_attached",
+        ] = "detected",
     ) -> None:
         """An artifact was recorded (not a duplicate).
 
-        ``source`` distinguishes Phase 1 command interception (``detected``)
-        from Phase 2 session-load discovery (``discovered``) — one event, per
-        the conventions' reuse-first rule; ``discovered`` is not in the closed
-        past-tense verb list, so a separate ``vibe.artifact_discovered`` event
-        would violate the naming taxonomy.
+        ``source`` tells a PR/MR the session created or reopened
+        (``detected``) from one it checked out (``checked_out``), the one of
+        the linked worktree the session opened in or moved to
+        (``opened_in_worktree``), a pull request a PR automation tool attached
+        by number or URL (``attached``) and one the agent added with
+        ``attach_pull_request`` (``agent_attached``) — one event, per the
+        conventions' reuse-first rule.
         """
         self._client.send_telemetry_event(
             "vibe.artifact_created",
@@ -262,6 +288,26 @@ class SessionTelemetry:
         self._client.send_telemetry_event(
             "vibe.artifact_mark_viewed",
             {"nb_artifacts": nb_artifacts, "nb_already_viewed": nb_already_viewed},
+        )
+
+    def record_artifact_dismissed(
+        self,
+        *,
+        provider: Literal["github", "gitlab"],
+        state: PullRequestLifecycleState | None,
+        had_auto_fix: bool,
+        had_archive_on_merge: bool,
+        had_auto_merge: bool,
+    ) -> None:
+        self._client.send_telemetry_event(
+            "vibe.artifact_dismissed",
+            {
+                "provider": provider,
+                "state": state,
+                "had_auto_fix": had_auto_fix,
+                "had_archive_on_merge": had_archive_on_merge,
+                "had_auto_merge": had_auto_merge,
+            },
         )
 
     def record_artifact_detection_failed(
@@ -300,6 +346,45 @@ class SessionTelemetry:
             {"provider": provider, "trigger": trigger, "changed": changed},
         )
 
+    def record_auto_fix_detected(
+        self,
+        *,
+        subscription_id: str,
+        event_kind: str,
+        event_key_hash: str,
+        verdict: GuardVerdict,
+    ) -> None:
+        """PR auto-fix saw a pull request event it has not handled yet."""
+        self._client.send_telemetry_event(
+            "vibe.auto_fix.detected",
+            {
+                "subscription_id": subscription_id,
+                "event_kind": event_kind,
+                "event_key_hash": event_key_hash,
+                "verdict": verdict,
+            },
+        )
+
+    def record_auto_fix_triggered(
+        self, *, subscription_id: str, event_kinds: list[str], nb_events: int
+    ) -> None:
+        self._client.send_telemetry_event(
+            "vibe.auto_fix.triggered",
+            {
+                "subscription_id": subscription_id,
+                "event_kinds": event_kinds,
+                "nb_events": nb_events,
+            },
+        )
+
+    def record_auto_fix_paused(
+        self, *, subscription_id: str, pause_reason: AutoFixPauseReason
+    ) -> None:
+        self._client.send_telemetry_event(
+            "vibe.auto_fix.paused",
+            {"subscription_id": subscription_id, "pause_reason": pause_reason},
+        )
+
     def record_artifact_sync_failed(
         self,
         *,
@@ -311,4 +396,22 @@ class SessionTelemetry:
         self._client.send_telemetry_event(
             "vibe.artifact_sync_failed",
             {"provider": provider, "trigger": trigger, "error_type": error_type},
+        )
+
+    def record_manual_shell_done(
+        self,
+        *,
+        status: ManualShellStatus,
+        is_exit_nonzero: bool | None,
+        command_environment: ManualShellEnvironment,
+        duration_ms: int,
+        error_type: ManualShellErrorType | None = None,
+    ) -> None:
+        """Record one human-initiated `!` shell command at terminal settlement."""
+        self._client.send_manual_shell_done(
+            status=status,
+            is_exit_nonzero=is_exit_nonzero,
+            command_environment=command_environment,
+            duration_ms=duration_ms,
+            error_type=error_type,
         )

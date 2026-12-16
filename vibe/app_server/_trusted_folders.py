@@ -1,10 +1,11 @@
 """The ``workspace/trust/folders/*`` RPCs: read, edit and add trust-store entries.
 
 Every call works on the trust file as it is now, which other Vibe processes
-may have written, through a manager of its own: the managers of running app
-servers are never touched, so a change applies the next time Vibe starts.
-Their own later writes only merge their change into the file, so they never
-undo one made here.
+may have written, through a manager of its own. The managers of running app
+servers read the file again once it changed, so a change reaches their next
+trust check; a session keeps the project config it already loaded. Their own
+later writes only merge their change into the file, so they never undo one
+made here.
 """
 
 from __future__ import annotations
@@ -15,8 +16,8 @@ import os
 from pathlib import Path
 from typing import Any, Concatenate, Literal
 
-from vibe.app_server._dispatch import method_not_found
-from vibe.app_server._model import ProtocolModel, validate_wire
+from vibe.app_server._dispatch import method_not_found, validate_params
+from vibe.app_server._model import ProtocolModel
 from vibe.app_server._workspace import WorkspaceTrustError
 from vibe.app_server.protocol import (
     TrustFolderCandidate,
@@ -35,6 +36,7 @@ from vibe.core.trusted_folders import (
     TrustFileError,
     is_in_scratch_dir,
 )
+from vibe.utils.session_environment import fallback_cwd
 
 TRUST_FOLDER_METHODS = frozenset({
     "workspace/trust/folders/add",
@@ -53,20 +55,20 @@ async def dispatch_trust_folders(
     """Answer one ``TRUST_FOLDER_METHODS`` request off the event loop."""
     match method:
         case "workspace/trust/folders/list":
-            validate_wire(WorkspaceTrustFoldersListParams, raw_params)
+            validate_params(WorkspaceTrustFoldersListParams, raw_params)
             return await asyncio.to_thread(_in_file, read_trusted_folders)
         case "workspace/trust/folders/update":
-            update = validate_wire(WorkspaceTrustFoldersUpdateParams, raw_params)
+            update = validate_params(WorkspaceTrustFoldersUpdateParams, raw_params)
             return await asyncio.to_thread(
                 _in_file, update_trusted_folder, update.path, update.state
             )
         case "workspace/trust/folders/inspect":
-            inspect = validate_wire(WorkspaceTrustFoldersInspectParams, raw_params)
+            inspect = validate_params(WorkspaceTrustFoldersInspectParams, raw_params)
             return await asyncio.to_thread(
                 _in_file, inspect_trust_folder, inspect.path, cwd(inspect.cwd)
             )
         case "workspace/trust/folders/add":
-            add = validate_wire(WorkspaceTrustFoldersAddParams, raw_params)
+            add = validate_params(WorkspaceTrustFoldersAddParams, raw_params)
             return await asyncio.to_thread(
                 _in_file, add_trusted_folder, add.path, cwd(add.cwd)
             )
@@ -107,7 +109,7 @@ def update_trusted_folder(
     trust_store: TrustedFoldersManager, path: str, state: TrustFolderState
 ) -> WorkspaceTrustFoldersResponse:
     """Move or drop one stored entry; home and its ancestors are never trusted."""
-    if state == "trusted" and (problem := _problem(_resolve(path, Path.cwd()))):
+    if state == "trusted" and (problem := _problem(_resolve(path, fallback_cwd()))):
         raise WorkspaceTrustError(f"Cannot trust {path}: {problem}")
     target = None if state == "undecided" else state == "trusted"
     if not trust_store.edit(path, target):

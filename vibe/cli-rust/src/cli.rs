@@ -51,6 +51,11 @@ pub struct Cli {
     #[arg(long = "resume", num_args = 0..=1, conflicts_with = "continue_session", overrides_with = "resume")]
     pub resume: Option<Option<String>>,
 
+    /// Start the new session under this ID (a UUID), to resume it later with
+    /// --resume. Refused when a saved session already has it.
+    #[arg(long = "session-id", value_name = "UUID", value_parser = parse_session_id, conflicts_with_all = ["continue_session", "resume"], overrides_with = "session_id")]
+    pub session_id: Option<String>,
+
     /// Setup API key and exit.
     #[arg(long = "setup", action = ArgAction::SetTrue, overrides_with = "setup")]
     pub setup: bool,
@@ -125,13 +130,14 @@ pub struct Cli {
     pub output_dir: Option<PathBuf>,
 
     /// Agent to use (default, or custom from ~/.vibe/agents/NAME.toml).
-    /// Defaults to the 'default_agent' config setting. Approval policy names
-    /// are still accepted for compatibility.
+    /// Defaults to the 'default_agent' config setting. An approval policy name
+    /// (ask, accept-edits, smart-approve, auto-approve) still selects that
+    /// policy, as --approval-policy does.
     #[arg(long = "agent", value_name = "NAME", overrides_with = "agent")]
     pub agent: Option<String>,
 
-    /// Approval policy to use (ask, accept-edits, smart-approve, auto-approve,
-    /// or custom). Defaults to the 'default_approval_policy' config setting.
+    /// Approval policy to use (ask, accept-edits, smart-approve or
+    /// auto-approve). Defaults to the 'default_approval_policy' config setting.
     #[arg(
         long = "approval-policy",
         value_name = "NAME",
@@ -150,8 +156,9 @@ pub struct Cli {
     #[arg(long = "thinking", value_name = "LEVEL", overrides_with = "thinking")]
     pub thinking: Option<String>,
 
-    /// Approves all tool calls without prompting: a new session on a built-in
-    /// mode starts the auto-approve agent instead.
+    /// Approves all tool calls without prompting: a new or resumed session runs
+    /// in, and saves, the auto-approve policy. Ignored when
+    /// 'enable_auto_approve' is false.
     #[arg(long = "auto-approve", visible_alias = "yolo", action = ArgAction::SetTrue, overrides_with = "auto_approve")]
     pub auto_approve: bool,
 
@@ -213,6 +220,34 @@ pub fn rewrite_update_argv(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsStr
     args
 }
 
+/// Whether `args` may name `vibe status` or `vibe stop`, so their gate is only checked then.
+pub fn may_name_shared_command(args: &[std::ffi::OsString]) -> bool {
+    args.iter()
+        .skip(1)
+        .any(|arg| arg == "status" || arg == "stop")
+}
+
+/// Parse `args`. Without `shared_commands`, `status` and `stop` are not subcommands: the word is
+/// the initial prompt, as before D15.
+pub fn try_parse(args: Vec<std::ffi::OsString>, shared_commands: bool) -> Result<Cli, clap::Error> {
+    use clap::{CommandFactory, FromArgMatches};
+
+    let mut command = Cli::command();
+    if !shared_commands {
+        // A name no argument can match.
+        for (name, unmatched) in [("status", "status\0"), ("stop", "stop\0")] {
+            command = command.mut_subcommand(name, |sub| sub.name(unmatched));
+        }
+    }
+    let mut matches = command.try_get_matches_from_mut(args)?;
+    if let Some(message) =
+        crate::shared_server::command::session_options_refusal(&command, &matches)
+    {
+        return Err(command.error(clap::error::ErrorKind::ArgumentConflict, message));
+    }
+    Cli::from_arg_matches_mut(&mut matches).map_err(|error| error.format(&mut command))
+}
+
 #[derive(Debug, clap::Subcommand)]
 pub enum CliCommand {
     /// Manage MCP server configuration without starting a session.
@@ -225,6 +260,30 @@ pub enum CliCommand {
         #[command(subcommand)]
         command: crate::config_command::ConfigCommand,
     },
+    /// Show the shared app servers and the sessions open in each.
+    /// Hidden until the shared app server is on by default (D15).
+    #[command(hide = true)]
+    Status {
+        /// Anything typed after the command, refused (`session_options_refusal`).
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
+        rest: Vec<String>,
+    },
+    /// Stop the shared app servers; asks first when a session is in a turn.
+    #[command(hide = true)]
+    Stop {
+        /// Stop sessions in a turn without asking; their turns can be resumed.
+        #[arg(long)]
+        yes: bool,
+        /// As --yes, and end a server that does not answer or does not exit (SIGTERM, then
+        /// SIGKILL after 10 s; TerminateProcess on Windows).
+        #[arg(long)]
+        force: bool,
+        /// Anything else typed after the command, refused (`session_options_refusal`).
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
+        rest: Vec<String>,
+    },
+    /// Sign out of Mistral Vibe and clear stored credentials.
+    Logout,
     /// Serve many headless runs over JSON-RPC on stdin and stdout (experimental).
     #[command(hide = true)]
     RunServer {
@@ -320,11 +379,21 @@ pub enum StartupInput {
     Ignored,
 }
 
-/// The new session's model and thinking level, applied to it only.
+/// The new session's ID, model and thinking level, applied to it only.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StartModel {
     pub model: Option<String>,
     pub thinking: Option<String>,
+    pub session_id: Option<String>,
+}
+
+/// `--session-id`: a hyphenated UUID in any case, sent lowercase as `--resume` reads it.
+fn parse_session_id(value: &str) -> Result<String, String> {
+    uuid::Uuid::try_parse(value)
+        .ok()
+        .filter(|_| value.len() == 36)
+        .map(|id| id.hyphenated().to_string())
+        .ok_or_else(|| format!("'{value}' is not a hyphenated UUID"))
 }
 
 /// The session a headless run works in: `-c` as `--continue` does, `--resume <id>` that exact one.
@@ -341,6 +410,8 @@ pub enum HeadlessSession {
 pub struct HeadlessOptions {
     pub prompt: String,
     pub session: HeadlessSession,
+    /// `--session-id`: the ID a new session starts under.
+    pub session_id: Option<String>,
     pub output: OutputFormat,
     pub max_turns: Option<u32>,
     pub max_price: Option<f64>,
@@ -520,6 +591,7 @@ impl Cli {
         let worktree = self.worktree_request(Some(prompt.clone()));
         Ok(HeadlessOptions {
             session,
+            session_id: start_model.session_id,
             output: self.output.clone(),
             max_turns: self.max_turns,
             max_price: self.max_price,
@@ -587,6 +659,7 @@ impl Cli {
         Ok(StartModel {
             model: self.model.clone(),
             thinking: self.thinking.clone(),
+            session_id: self.session_id.clone(),
         })
     }
 

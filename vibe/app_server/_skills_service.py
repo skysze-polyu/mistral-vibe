@@ -15,16 +15,22 @@ behaviour, the host owns the session.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Protocol
 
-from vibe.app_server._dispatch import DispatchResult, RequestFailure, method_not_found
+from vibe.app_server._dispatch import (
+    DispatchResult,
+    RequestFailure,
+    method_not_found,
+    validate_params,
+)
 from vibe.app_server._local_skills import (
     ENTRY_FILE,
     delete_skill_folder,
     listed_skill_folder,
 )
-from vibe.app_server._model import ProtocolModel, validate_wire
+from vibe.app_server._model import ProtocolModel
 from vibe.app_server._skill_toggles import set_skill_enabled
 from vibe.app_server.models import (
     SkillCatalogEntry,
@@ -65,6 +71,7 @@ from vibe.core.config.orchestrator import ConfigOrchestrator
 from vibe.core.platform_auth import PlatformCredentialFactory
 from vibe.core.skills.models import ManifestEntry, SkillScope
 from vibe.core.skills.registry import (
+    RegistryFailureCause,
     RegistrySkillsError,
     SharedSkillCatalog,
     check_new_versions,
@@ -166,6 +173,17 @@ class SkillsHost(Protocol):
         ...
 
 
+_REGISTRY_FAILURE_CODES: Mapping[RegistryFailureCause, ProtocolErrorCode] = {
+    "unauthorized": ProtocolErrorCode.UNAUTHORIZED,
+    "forbidden": ProtocolErrorCode.FORBIDDEN,
+    "not_found": ProtocolErrorCode.NOT_FOUND,
+    "unavailable": ProtocolErrorCode.INTERNAL_ERROR,
+    "unsaved": ProtocolErrorCode.INTERNAL_ERROR,
+    "refused": ProtocolErrorCode.INVALID_PARAMS,
+}
+"""The code of a registry change's failure: only a refused request is bad input."""
+
+
 def _loaded_pick(runtime: RuntimeSnapshot, entry: ManifestEntry) -> str | None:
     return next(
         (
@@ -188,72 +206,72 @@ class SkillsController:
         match method:
             case "skills/list":
                 response: ProtocolModel = self._list(
-                    validate_wire(SkillsListParams, raw_params)
+                    validate_params(SkillsListParams, raw_params)
                 )
                 runtime_updated = False
             case "skills/installed":
                 response = self._installed(
-                    validate_wire(SkillsInstalledParams, raw_params)
+                    validate_params(SkillsInstalledParams, raw_params)
                 )
                 runtime_updated = False
             case "skills/catalog":
                 response = await self._catalog(
-                    validate_wire(SkillsCatalogParams, raw_params)
+                    validate_params(SkillsCatalogParams, raw_params)
                 )
                 runtime_updated = False
             case "skills/versions":
                 response = await self._versions(
-                    validate_wire(SkillsVersionsParams, raw_params)
+                    validate_params(SkillsVersionsParams, raw_params)
                 )
                 runtime_updated = False
             case "skills/updates":
                 response = await self._updates(
-                    validate_wire(SkillsUpdatesParams, raw_params)
+                    validate_params(SkillsUpdatesParams, raw_params)
                 )
                 runtime_updated = False
             case "skills/detail":
                 response = await self._detail(
-                    validate_wire(SkillsDetailParams, raw_params)
+                    validate_params(SkillsDetailParams, raw_params)
                 )
                 runtime_updated = False
             case "skills/import":
                 response = await self._import(
-                    validate_wire(SkillsImportParams, raw_params)
+                    validate_params(SkillsImportParams, raw_params)
                 )
                 runtime_updated = True
             case "skills/setVersion":
                 response = await self._set_version(
-                    validate_wire(SkillsSetVersionParams, raw_params)
+                    validate_params(SkillsSetVersionParams, raw_params)
                 )
                 runtime_updated = True
             case "skills/setLatest":
                 response = await self._set_latest(
-                    validate_wire(SkillsSetLatestParams, raw_params)
+                    validate_params(SkillsSetLatestParams, raw_params)
                 )
                 runtime_updated = True
             case "skills/setAlias":
                 response = await self._set_alias(
-                    validate_wire(SkillsSetAliasParams, raw_params)
+                    validate_params(SkillsSetAliasParams, raw_params)
                 )
                 runtime_updated = True
             case "skills/remove":
                 response = await self._remove(
-                    validate_wire(SkillsRemoveParams, raw_params)
+                    validate_params(SkillsRemoveParams, raw_params)
                 )
                 runtime_updated = True
             case "skills/convertLocal":
                 response = await self._convert_local(
-                    validate_wire(SkillsConvertLocalParams, raw_params)
+                    validate_params(SkillsConvertLocalParams, raw_params)
                 )
                 runtime_updated = True
             case "skills/deleteLocal":
                 response = await self._delete_local(
-                    validate_wire(SkillsDeleteLocalParams, raw_params)
+                    validate_params(SkillsDeleteLocalParams, raw_params)
                 )
                 runtime_updated = True
             case "skills/setEnabled":
                 response = await self._set_enabled(
-                    validate_wire(SkillsSetEnabledParams, raw_params)
+                    validate_params(SkillsSetEnabledParams, raw_params)
                 )
                 runtime_updated = True
             case _:
@@ -380,12 +398,17 @@ class SkillsController:
                 credentials=self._host.credentials,
             )
         except RegistrySkillsError as exc:
-            raise RequestFailure(ProtocolErrorCode.INVALID_PARAMS, exc.reason) from exc
+            code = _REGISTRY_FAILURE_CODES[exc.cause]
+            raise RequestFailure(code, exc.reason) from exc
         return await self._refreshed()
 
     async def _import_for_session(
         self, params: SkillsImportParams
     ) -> SkillsSessionImportResponse:
+        """Pick a shared skill for this session alone. A registry failure stays
+        ``invalid_params`` whatever its cause: Desktop shows that code as a
+        skill that could not load.
+        """
         if self._host.sandboxed:
             raise RequestFailure(
                 ProtocolErrorCode.INVALID_PARAMS,

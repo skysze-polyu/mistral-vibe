@@ -50,11 +50,8 @@ def _cached_key() -> str | None:
 
 @pytest.fixture
 def credentials(monkeypatch, tmp_path):
-    from vibe.core.config import (
-        EnvValueOrigin,
-        forget_env_value_origin,
-        record_env_value_origin,
-    )
+    from tests.conftest import forget_env_value_origin
+    from vibe.core.config import EnvValueOrigin, record_env_value_origin
 
     for name in list(os.environ):
         if name.startswith("VIBE_CLI_OIDC_"):
@@ -245,11 +242,12 @@ def test_unsafe_identity_bypasses_shared_caches_without_api_key_fallback(
 
 
 @pytest.mark.asyncio
-async def test_discovered_tenant_is_stored_for_its_workspace_selection(
+async def test_discovered_tenant_is_stored_and_env_override_does_not_overwrite(
     credentials, monkeypatch
 ):
     explicit = _cached_key()
     monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID")
+    monkeypatch.delenv("VIBE_CLI_OIDC_WORKSPACE_ID")
     assert _cached_key() is None
     discover = AsyncMock(
         return_value=OidcTenant(
@@ -267,17 +265,28 @@ async def test_discovered_tenant_is_stored_for_its_workspace_selection(
     )
     assert isinstance(resolved, PlatformCredentialSnapshot)
     assert credentials[0].tenant == StoredOidcTenant(
-        selection="workspace-a",
-        organization_id="organization-a",
-        workspace_id="workspace-a",
+        selection="", organization_id="organization-a", workspace_id="workspace-a"
     )
     # Survives clearing the in-memory resolver (simulating restart).
     clear_default_cli_tenant_resolver()
     assert _cached_key() == explicit
     discover.assert_awaited_once()
+    # An env workspace override resolves without overwriting persisted tenant.
     monkeypatch.setenv("VIBE_CLI_OIDC_WORKSPACE_ID", "workspace-b")
     assert _cached_key() is None
-    monkeypatch.setenv("VIBE_CLI_OIDC_WORKSPACE_ID", "workspace-a")
+    discover.return_value = OidcTenant(
+        organization_id="organization-b", workspace_id="workspace-b"
+    )
+    override_resolved = await default_platform_credentials("MISTRAL_API_KEY").resolve(
+        PlatformCredentialTarget("https://api.mistral.ai")
+    )
+    assert isinstance(override_resolved, PlatformCredentialSnapshot)
+    assert override_resolved.headers["x-external-organization-id"] == "organization-b"
+    assert override_resolved.headers["x-external-workspace-id"] == "workspace-b"
+    assert credentials[0].tenant == StoredOidcTenant(
+        selection="", organization_id="organization-a", workspace_id="workspace-a"
+    )
+    monkeypatch.delenv("VIBE_CLI_OIDC_WORKSPACE_ID")
     assert _cached_key() == explicit
 
 
@@ -287,6 +296,7 @@ async def test_stored_tenant_survives_id_token_refresh(credentials, monkeypatch)
     /reload right after a refresh drops the org config.
     """
     monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID")
+    monkeypatch.delenv("VIBE_CLI_OIDC_WORKSPACE_ID")
     discover = AsyncMock(
         return_value=OidcTenant(
             organization_id="organization-a", workspace_id="workspace-a"
@@ -653,7 +663,7 @@ async def test_disabled_remote_features_do_not_discover_oidc_tenant(
 
 
 def test_disabled_oidc_preserves_api_key_cache_keys(credentials, monkeypatch):
-    monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED")
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     monkeypatch.setenv("MISTRAL_API_KEY", "api-key")
     monkeypatch.setattr(
         OidcCredentialStore, "_load", lambda self: pytest.fail("OIDC read")

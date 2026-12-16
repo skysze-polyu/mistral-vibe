@@ -8,7 +8,8 @@ use crate::mouse::MouseTarget;
 use crate::selection::{self, RegionId, Release};
 
 use super::screens;
-use super::{InputCard, OnboardingState};
+use super::{Action, InputCard, OnboardingState};
+use crate::setup::auth::tenant_picker::PickerOutcome;
 
 /// End a gesture whose release was dropped: motion without a button, a key or a focus loss.
 pub fn end_dropped_gesture(app: &mut App, event: &Event) -> bool {
@@ -30,8 +31,35 @@ pub fn handle_mouse(
     wizard: &mut OnboardingState,
     event: MouseEvent,
     target: MouseTarget,
-) {
+) -> Option<Action> {
     let at = (event.column, event.row);
+    if target == MouseTarget::OnboardingTenantList {
+        if matches!(
+            event.kind,
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+        ) {
+            selection::clear_region(app, RegionId::BottomApp);
+            wizard
+                .tenant_picker
+                .handle_wheel(event.kind == MouseEventKind::ScrollDown, Some(at));
+            return None;
+        }
+        let outcome = wizard.tenant_picker.handle_mouse(event);
+        if matches!(event.kind, MouseEventKind::Up(MouseButton::Left)) {
+            selection::clear_region(app, RegionId::BottomApp);
+        }
+        if let PickerOutcome::Selected {
+            organization_id,
+            workspace_id,
+        } = outcome
+        {
+            return Some(Action::SelectTenant {
+                organization_id,
+                workspace_id,
+            });
+        }
+        return None;
+    }
     match event.kind {
         MouseEventKind::Down(MouseButton::Left) => {
             if target == MouseTarget::OnboardingInputs {
@@ -46,7 +74,7 @@ pub fn handle_mouse(
             let same_cell = app.selection.press.is_none_or(|press| press == at);
             let selected = matches!(selection::release(app), Release::Selected);
             if !same_cell || selected {
-                return;
+                return None;
             }
             match target {
                 MouseTarget::OnboardingThemeList => {
@@ -65,6 +93,7 @@ pub fn handle_mouse(
         }
         _ => {}
     }
+    None
 }
 
 /// The input card under `at`, by paint-time hit target.
@@ -105,30 +134,26 @@ fn row_index(wizard: &OnboardingState, at: (u16, u16)) -> Option<usize> {
 }
 
 /// Whether pointer movement entered, left, or switched between hover-styled wizard targets.
-pub fn hover_changed(
-    app: &App,
-    wizard: &OnboardingState,
-    prev: Option<(u16, u16)>,
-    next: Option<(u16, u16)>,
-) -> bool {
+pub fn hover_changed(app: &App, prev: Option<(u16, u16)>, next: Option<(u16, u16)>) -> bool {
     let hit = |at: Option<(u16, u16)>| {
         let at = at?;
-        let theme = (wizard.screen == super::Screen::ThemeSelection)
-            .then(|| {
-                wizard
-                    .theme_rows
-                    .iter()
-                    .position(|(rect, _)| rect.contains(at.into()))
-            })
-            .flatten();
-        let link = app
-            .view
-            .link_hitmap
-            .iter()
-            .position(|link| link.contains(at));
-        (theme.is_some() || link.is_some()).then_some((theme, link))
+        let click = (app.view.wizard_clicks.iter()).position(|rect| rect.contains(at.into()));
+        let link = (app.view.link_hitmap.iter()).position(|link| link.contains(at));
+        (click.is_some() || link.is_some()).then_some((click, link))
     };
     hit(prev) != hit(next)
+}
+
+/// A wizard cell a click acts on: it takes the hover tint here, and the hand through `hover::at`.
+pub fn click_target(app: &mut App, f: &mut ratatui::Frame, rect: Rect) {
+    app.view.wizard_clicks.push(rect);
+    if app
+        .view
+        .mouse_position
+        .is_some_and(|at| rect.contains(at.into()))
+    {
+        crate::ui::list_hover::tint(f.buffer_mut(), rect);
+    }
 }
 
 /// Clear transient onboarding selection, chrome, and notice state before leaving the wizard.

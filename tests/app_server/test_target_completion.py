@@ -62,6 +62,7 @@ _RESPONSES = ProviderConfig(
                 "base_url": "http://127.0.0.1:8080/v1",
                 "api_key_env_var": "LOCAL_KEY",
                 "temperature": 0.3,
+                "top_p": 0.9,
                 "reasoning_effort": "high",
             },
             id="openai",
@@ -74,6 +75,7 @@ _RESPONSES = ProviderConfig(
                 "base_url": "https://api.openai.com/v1",
                 "api_key_env_var": "OPENAI_API_KEY",
                 "temperature": 0.3,
+                "top_p": 0.9,
                 "reasoning_effort": "high",
             },
             id="openai responses",
@@ -102,35 +104,25 @@ _RESPONSES = ProviderConfig(
                 "base_url": "https://api.anthropic.com",
                 "api_key_env_var": "ANTHROPIC_API_KEY",
                 "thinking": "high",
+                "top_p": 0.9,
             },
             id="anthropic",
         ),
     ],
 )
 def test_a_supported_provider_gets_its_type_and_the_settings_it_takes(
-    provider: ProviderConfig, expected: dict[str, Any]
-) -> None:
-    # Do
-    completion = _target_session_store._completion(
-        provider, replace(_ROUTE, model=expected["model"])
-    )
-
-    # Assert
-    assert completion == expected
-    _target_completion.parse_completion_config(completion)
-
-
-def test_a_top_p_the_target_cannot_send_is_logged(
-    caplog: pytest.LogCaptureFixture,
+    provider: ProviderConfig, expected: dict[str, Any], caplog: pytest.LogCaptureFixture
 ) -> None:
     # Do
     with caplog.at_level(logging.WARNING, logger="vibe"):
-        _target_session_store._completion(
-            _RESPONSES, replace(_ROUTE, model="gpt-4-logged")
+        completion = _target_session_store._completion(
+            provider, replace(_ROUTE, model=expected["model"])
         )
 
     # Assert
-    assert "top_p of model 'gpt-4-logged'" in caplog.text
+    assert completion == expected
+    assert not caplog.records
+    _target_completion.parse_completion_config(completion)
 
 
 @pytest.mark.parametrize(
@@ -148,11 +140,11 @@ def test_a_top_p_the_target_cannot_send_is_logged(
         pytest.param(
             ProviderConfig(
                 name="reasoning",
-                api_base="https://reasoning.example/v1",
+                api_base="https://reasoning.example/mistral",
                 api_key_env_var="KEY",
                 api_style="reasoning",
             ),
-            id="reasoning",
+            id="reasoning without /v1",
         ),
         pytest.param(
             ProviderConfig(
@@ -162,16 +154,6 @@ def test_a_top_p_the_target_cannot_send_is_logged(
                 extra_headers={"X-Team": "a"},
             ),
             id="extra headers",
-        ),
-        pytest.param(
-            ProviderConfig(
-                name="mistral-proxied",
-                api_base="https://proxy.example/v1",
-                api_key_env_var="KEY",
-                backend=Backend.MISTRAL,
-                extra_headers={"X-Team": "a"},
-            ),
-            id="Mistral with extra headers",
         ),
         pytest.param(
             ProviderConfig(name="llamacpp", api_base="http://127.0.0.1:8080/v1"),

@@ -23,8 +23,9 @@ permission rule reads.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import AbstractContextManager, nullcontext, suppress
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from contextlib import suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial
 import glob
@@ -35,19 +36,38 @@ import shlex
 import tempfile
 import time
 from typing import Any, Literal, cast
+from urllib.parse import urlsplit
 
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue, ValidationError
 
 from mistralai_vibe_local_harness.protocol import RustRuntimeBuiltinToolName
 from mistralai_vibe_local_harness.vibe import PathSpace, sandbox_path
 from mistralai_vibe_local_harness.vibe._permissions import (
+    GitHold,
     PermissionOutcome,
-    PushHold,
     exact_call_key,
 )
-from vibe.app_server._approval_permissions import remembered_scope_kind, tool_grant_kind
+from vibe.app_server._approval_permissions import (
+    escaped_subject,
+    remembered_scope_kind,
+    tool_grant_kind,
+)
+from vibe.app_server._client_provided_tools import (
+    ClientToolCaller,
+    ClientToolPermissionContext,
+)
 from vibe.app_server._cron import CRON_TOOL_NAME
-from vibe.app_server._git_push_hold import push_hold
+from vibe.app_server._git_hold import git_hold
+from vibe.app_server._pr_archive_on_merge import SET_PR_ARCHIVE_ON_MERGE_TOOL_NAME
+from vibe.app_server._pr_attach import (
+    ATTACH_PULL_REQUEST_TOOL_NAME,
+    DETACH_PULL_REQUEST_TOOL_NAME,
+)
+from vibe.app_server._pr_auto_fix import (
+    SET_PR_AUTO_FIX_TOOL_NAME,
+    authored_by_gh_account,
+)
+from vibe.app_server._pr_auto_merge import SET_PR_AUTO_MERGE_TOOL_NAME
 from vibe.app_server._project_moves import (
     LIST_PROJECTS_TOOL_NAME,
     MOVE_TO_PROJECT_TOOL_NAME,
@@ -57,6 +77,9 @@ from vibe.app_server._provided_tools import (
     USER_QUESTION,
     VIBE_PROVIDED_TOOL_MODES,
     VIBE_TOOL_GROUP,
+    WEB_FETCH_TOOL_NAME,
+    WEB_SEARCH_TOOL_NAME,
+    effective_web_search_permission,
 )
 from vibe.app_server._session_peers import (
     LIST_SESSIONS_TOOL_NAME,
@@ -67,7 +90,10 @@ from vibe.app_server._session_peers import (
 )
 from vibe.app_server.models import GrantScopeKind
 from vibe.core.config import VibeConfigSchema
+from vibe.core.config._setting_keys import UnusedConfigKeysError
+from vibe.core.config.builder import ConfigMergeError, InvalidConfigError
 from vibe.core.config.layers._base import BaseTomlConfigLayer
+from vibe.core.config.layers.fragments import UserConfigFragmentsLayer
 from vibe.core.config.orchestrator import ConfigOrchestrator
 from vibe.core.config.types import MISSING_BACKING_STORE_DATA_FINGERPRINT
 from vibe.core.config.vibe_schema import stored_tool_allowlist_patterns
@@ -89,6 +115,14 @@ from vibe.core.tools.builtins._shell_secret_dumps import (
     shell_secret_dump,
 )
 from vibe.core.tools.builtins.bash import BashToolConfig
+from vibe.core.tools.builtins.web_fetch import (
+    WebFetch,
+    WebFetchArgs,
+    WebFetchConfig,
+    parse_and_validate_url,
+    parse_ip_literal,
+    parse_web_fetch_config,
+)
 from vibe.core.tools.builtins.windows_shell import windows_redirect_writes
 from vibe.core.tools.manager import NoSuchToolError, ToolManager
 from vibe.core.tools.models import (
@@ -119,14 +153,29 @@ _SHELL_TOOL_SOURCES = frozenset({"bash", "powershell", "git_bash"})
 # nothing. Marking seen, renaming and pinning only update session metadata. These tools
 # are allowed by default; explicit per-tool permissions still take precedence.
 _ALLOWED_BY_DEFAULT = frozenset({
+    ATTACH_PULL_REQUEST_TOOL_NAME,
     CRON_TOOL_NAME,
+    DETACH_PULL_REQUEST_TOOL_NAME,
     LIST_PROJECTS_TOOL_NAME,
     LIST_SESSIONS_TOOL_NAME,
     MARK_SESSIONS_SEEN_TOOL_NAME,
     PIN_SESSIONS_TOOL_NAME,
     READ_SESSION_TOOL_NAME,
     RENAME_SESSION_TOOL_NAME,
+    SET_PR_ARCHIVE_ON_MERGE_TOOL_NAME,
+    WEB_SEARCH_TOOL_NAME,
 })
+# Tools whose card is answered for that one call: no answer carries over.
+_ASKED_ON_OTHERS_PULL_REQUESTS = frozenset({
+    SET_PR_AUTO_FIX_TOOL_NAME,
+    SET_PR_AUTO_MERGE_TOOL_NAME,
+})
+_NEVER_REMEMBERED = _ASKED_ON_OTHERS_PULL_REQUESTS
+
+# Provided tools whose approvals are scoped to each call's URL/origin rather than
+# the whole tool: approving one origin must never grant every later call.
+_WEB_FETCH_ROUTE = f"{VIBE_TOOL_GROUP}.{WEB_FETCH_TOOL_NAME}"
+_CALL_SCOPED_PROVIDED_TOOLS = frozenset({_WEB_FETCH_ROUTE})
 
 # The routes of Vibe's tools pinned allowed: the direct path registers them on
 # the Host with mode `allow`, or never gates them (the question to the user),
@@ -213,21 +262,77 @@ class ProvidedToolNames:
     def __init__(self) -> None:
         self._by_catalogue: dict[str, Mapping[str, str]] = {}
         self._client_groups: frozenset[str] = frozenset()
+        self._client_ask_routes: frozenset[str] = frozenset()
+        self._client_origin_scoped_routes: frozenset[str] = frozenset()
+        self._client_permission_groups: dict[str, str] = {}
+        # Aliases of builtin ``web_search`` connectors whose ``open_url`` route
+        # must be denied when the session's ``web_fetch.source`` is local/off.
+        # Defaults to ``{"web_search"}`` until a real catalog is loaded (which
+        # clears it if a non-builtin custom connector owns that alias).
+        self._builtin_open_url_aliases: frozenset[str] = frozenset({"web_search"})
 
     def register(self, catalogue: str, names: Mapping[str, str]) -> None:
         self._by_catalogue[catalogue] = dict(names)
 
-    def register_client_groups(self, groups: Sequence[str]) -> None:
-        """Name the groups a client runs itself, on its own authority."""
+    def register_builtin_open_url_aliases(self, aliases: Iterable[str]) -> None:
+        self._builtin_open_url_aliases = frozenset(aliases)
+
+    def is_builtin_open_url_route(self, route: str) -> bool:
+        group, sep, tool = route.partition(".")
+        if not sep or tool != "open_url" or not self._builtin_open_url_aliases:
+            return False
+        resolved = self.resolve(route)
+        for alias in self._builtin_open_url_aliases:
+            if (
+                resolved == f"connector_{alias}_open_url"
+                or group == f"connector_{alias}"
+            ):
+                return True
+        return False
+
+    def register_client_groups(
+        self,
+        groups: Sequence[str],
+        *,
+        ask_routes: Iterable[str] = (),
+        origin_scoped_routes: Iterable[str] = (),
+        permission_groups: Mapping[str, str] | None = None,
+    ) -> None:
+        """Name the groups a client runs itself, and any routes that ask by default."""
         self._client_groups = frozenset(groups)
+        self._client_ask_routes = frozenset(ask_routes)
+        self._client_origin_scoped_routes = frozenset(origin_scoped_routes)
+        self._client_permission_groups = (
+            dict(permission_groups) if permission_groups is not None else {}
+        )
 
     def runs_on_client(self, route: str) -> bool:
         """Whether ``route`` is a tool of a group the client runs itself."""
         return route.partition(".")[0] in self._client_groups
 
+    def runs_unasked_on_client(self, route: str) -> bool:
+        """Whether ``route`` is a client tool that runs on the client's own authority."""
+        return self.runs_on_client(route) and route not in self._client_ask_routes
+
+    def is_origin_scoped_client(self, route: str) -> bool:
+        """Whether ``route`` is a client tool whose grants are scoped per origin."""
+        return route in self._client_origin_scoped_routes
+
+    @property
+    def origin_scoped_routes(self) -> frozenset[str]:
+        return self._client_origin_scoped_routes
+
+    def permission_group(self, route: str) -> str:
+        """Grant key for ``route`` (shared client permission group or resolved tool name)."""
+        return self._client_permission_groups.get(route, self.resolve(route))
+
     def adopt(self, other: ProvidedToolNames) -> None:
         self._by_catalogue = dict(other._by_catalogue)
         self._client_groups = other._client_groups
+        self._client_ask_routes = other._client_ask_routes
+        self._client_origin_scoped_routes = other._client_origin_scoped_routes
+        self._client_permission_groups = dict(other._client_permission_groups)
+        self._builtin_open_url_aliases = other._builtin_open_url_aliases
 
     def resolve(self, route: str) -> str:
         for names in self._by_catalogue.values():
@@ -272,8 +377,8 @@ _OUTCOME_BY_PERMISSION: dict[ToolPermission, Literal["allow", "deny"]] = {
 }
 
 
-def _push_hold(text: object, *, powershell: bool) -> PushHold | None:
-    return push_hold(text, powershell=powershell) if isinstance(text, str) else None
+def _git_hold_of(text: object, *, powershell: bool) -> GitHold | None:
+    return git_hold(text, powershell=powershell) if isinstance(text, str) else None
 
 
 def _shell_command_scope(arguments: Mapping[str, Any]) -> str | None:
@@ -545,6 +650,13 @@ def _file_stamp(path: Path) -> str | None:
     return f"{stat.st_dev}:{stat.st_ino}:{stat.st_mtime_ns}:{stat.st_size}"
 
 
+def _store_stamp(layer: BaseTomlConfigLayer | UserConfigFragmentsLayer) -> str | None:
+    """What the layer's files hold now, comparable with its ``fingerprint``."""
+    if isinstance(layer, UserConfigFragmentsLayer):
+        return layer.store_stamp()
+    return _file_stamp(layer.file_path)
+
+
 class PermissionConfig:
     """The session's config as its permission decisions read it.
 
@@ -601,9 +713,9 @@ class PermissionConfig:
         file_layers = [
             layer
             for layer in self._orchestrator.layers
-            if isinstance(layer, BaseTomlConfigLayer)
+            if isinstance(layer, BaseTomlConfigLayer | UserConfigFragmentsLayer)
         ]
-        stamps = tuple(_file_stamp(layer.file_path) for layer in file_layers)
+        stamps = tuple(_store_stamp(layer) for layer in file_layers)
         if self._read is not None and self._read[:2] == (base, stamps):
             return
         if (
@@ -676,14 +788,223 @@ def _in_credential_store(path: str) -> bool:
     return any(in_credential_store(path, root) for root in {home, home.resolve()})
 
 
+_CLIENT_TARGET_MAX_CHARS = 160
+_CLIENT_APPROVAL_REASONS_LIMIT = 64
+_USER_PROMPT_URLS_LIMIT = 256
+_USER_PROMPT_ROOTS_LIMIT = 64
+_USER_PROMPT_URL_RE = re.compile(r"https?://[^\s<>\"'`]+", re.IGNORECASE)
+_USER_PROMPT_TRAILING_PUNCT = ",.;:!?'\"}"
+_USER_PROMPT_BROWSER_READ_ROUTES = frozenset({
+    "browser.read",
+    "browser.snapshot",
+    "browser.wait_for",
+})
+_LEGACY_BROWSER_PERMISSION_GROUP: dict[str, str] = {
+    "browser.read": "browser.read",
+    "browser.snapshot": "browser.read",
+    "browser.wait_for": "browser.read",
+    "browser.navigate": "browser.action",
+    "browser.click": "browser.action",
+    "browser.type": "browser.action",
+    "browser.press_key": "browser.action",
+}
+# Two-label public suffixes and shared multi-tenant hosting roots where
+# stripping a leading ``www.`` would fold onto an eTLD or platform apex.
+_NON_FOLDABLE_WWW_SUFFIXES = frozenset({
+    "ac.uk",
+    "appspot.com",
+    "azurewebsites.net",
+    "cloudfront.net",
+    "co.in",
+    "co.jp",
+    "co.kr",
+    "co.nz",
+    "co.uk",
+    "co.za",
+    "com.au",
+    "com.br",
+    "com.cn",
+    "com.hk",
+    "com.mx",
+    "com.sg",
+    "com.tw",
+    "firebaseapp.com",
+    "fly.dev",
+    "github.io",
+    "gitlab.io",
+    "gov.uk",
+    "herokuapp.com",
+    "ne.jp",
+    "net.au",
+    "netlify.app",
+    "onrender.com",
+    "or.jp",
+    "org.au",
+    "org.uk",
+    "pages.dev",
+    "railway.app",
+    "s3.amazonaws.com",
+    "vercel.app",
+    "web.app",
+    "workers.dev",
+})
+
+# Per-call cache shared across session + profile resolvers inside a single
+# SubagentPermissions.resolver_for invocation so subagent calls issue at most
+# one `tools/resolvePermission` RPC with no TOCTOU drift between resolvers.
+_SCOPED_CLIENT_PREFLIGHT_CACHE: ContextVar[
+    dict[tuple[str, str], ClientToolPermissionContext] | None
+] = ContextVar("_scoped_client_preflight_cache", default=None)
+
+type _ClientPermissionPreflight = Callable[
+    [str, Mapping[str, JsonValue], ClientToolCaller | None],
+    Awaitable[ClientToolPermissionContext],
+]
+
+
+def _has_malformed_host_labels(host: str) -> bool:
+    return not host or ".." in host or host.startswith(".") or host.endswith(".")
+
+
+def _canonical_domain_origin(scheme: str, host: str, port: int) -> str:
+    """Fold a leading ``www.`` label so apex and ``www.`` share one domain key.
+
+    Idempotent: refuses to fold ``www.www.*``, IP literals (``www.1.2.3.4``),
+    single-label hosts, or known two-label public/multi-tenant suffixes, and
+    re-brackets IPv6 hosts so the returned origin is always a valid URL.
+    """
+    canonical_host = host
+    if host.startswith("www."):
+        rest = host[4:]
+        if (
+            "." in rest
+            and not rest.startswith("www.")
+            and not rest.startswith(".")
+            and parse_ip_literal(rest) is None
+            and rest not in _NON_FOLDABLE_WWW_SUFFIXES
+        ):
+            canonical_host = rest
+    origin_host = f"[{canonical_host}]" if ":" in canonical_host else canonical_host
+    default_port = 443 if scheme == "https" else 80
+    if port == default_port:
+        return f"{scheme}://{origin_host}"
+    return f"{scheme}://{origin_host}:{port}"
+
+
+def _strip_trailing_url_punct(candidate: str) -> str:
+    """Trim sentence punctuation while preserving balanced ``()`` / ``[]`` in URLs."""
+    text = candidate
+    while text:
+        if text[-1] in _USER_PROMPT_TRAILING_PUNCT:
+            text = text[:-1]
+            continue
+        if text[-1] == ")" and text.count(")") > text.count("("):
+            text = text[:-1]
+            continue
+        if text[-1] == "]" and text.count("]") > text.count("["):
+            text = text[:-1]
+            continue
+        break
+    return text
+
+
+def _normalize_client_origin(raw: str | None) -> str | None:
+    """Validate and canonicalize an HTTP(S) domain origin via ``parse_and_validate_url``.
+
+    Rejects non-HTTP(S) schemes, port 0, whitespace, control/bidi characters,
+    userinfo, overlong URLs, and malformed hosts, and folds a leading ``www.``
+    label so apex/www redirects share one permission grant.
+    """
+    text = raw.strip() if isinstance(raw, str) else ""
+    if not text:
+        return None
+    if any(ord(ch) in _BIDI_CONTROLS for ch in text):
+        return None
+    try:
+        validated = parse_and_validate_url(text)
+    except ValueError:
+        return None
+    if _has_malformed_host_labels(validated.host):
+        return None
+    return _canonical_domain_origin(validated.scheme, validated.host, validated.port)
+
+
+def _normalize_exact_http_url(raw: object) -> tuple[str, str] | None:
+    """Return ``(canonical_exact_url_without_fragment, canonical_domain_origin)``."""
+    text = raw.strip() if isinstance(raw, str) else ""
+    if not text or any(ord(ch) in _BIDI_CONTROLS for ch in text):
+        return None
+    try:
+        validated = parse_and_validate_url(text)
+    except ValueError:
+        return None
+    if _has_malformed_host_labels(validated.host):
+        return None
+    origin = _canonical_domain_origin(validated.scheme, validated.host, validated.port)
+    split = urlsplit(validated.url)
+    path = split.path or "/"
+    exact = f"{origin}{path}?{split.query}" if split.query else f"{origin}{path}"
+    return exact, origin
+
+
+_BIDI_CONTROLS = frozenset({
+    0x200E,
+    0x200F,
+    0x202A,
+    0x202B,
+    0x202C,
+    0x202D,
+    0x202E,
+    0x2066,
+    0x2067,
+    0x2068,
+    0x2069,
+})
+
+
+def _sanitize_client_target(raw: str | None) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    collapsed = " ".join(escaped_subject(raw).split())
+    if not collapsed:
+        return None
+    if len(collapsed) > _CLIENT_TARGET_MAX_CHARS:
+        return collapsed[: _CLIENT_TARGET_MAX_CHARS - 1].rstrip() + "…"
+    return collapsed
+
+
+def _client_origin_scope_label(grant_key: str, origin: str) -> str:
+    if grant_key == "browser":
+        return f"using browser on {origin}"
+    if grant_key.endswith(".read"):
+        return f"reading {origin}"
+    if grant_key.endswith(".action"):
+        return f"interacting with {origin}"
+    return f"{grant_key} on {origin}"
+
+
+def _client_approval_reason(target: str | None, origin: str | None) -> str | None:
+    if target and origin:
+        # Always append the verified canonical origin unconditionally so
+        # untrusted page text (e.g. a label containing `https://github.com.evil`)
+        # can never suppress displaying the real origin being granted.
+        return f"{target} on {origin}"
+    if target:
+        return target
+    return origin
+
+
 def approved_calls(
     session_id: str, tool_name: str, arguments: Mapping[str, Any]
 ) -> tuple[ApprovedCall, ...]:
     """What an answer that remembers a call approved: the exact call, by the
-    runtime's key, and for a provided tool every call of it.
+    runtime's key, and for an unscoped provided tool every call of it.
     """
     exact = ApprovedCall(session_id, *exact_call_key(tool_name, dict(arguments)))
-    if tool_name in RUST_BUILTIN_TOOL_SOURCES:
+    if (
+        tool_name in RUST_BUILTIN_TOOL_SOURCES
+        or tool_name in _CALL_SCOPED_PROVIDED_TOOLS
+    ):
         return (exact,)
     return (exact, ApprovedCall(session_id, tool_name, ""))
 
@@ -706,8 +1027,18 @@ class UnifiedPermissionResolver:
         *,
         path_space: PathSpace = "host",
         command_environment: CommandEnvironment = "unix",
-        api_key_policy: Callable[[], AbstractContextManager[None]] | None = None,
         permission_config: PermissionConfig | None = None,
+        web_fetch_source: Literal["local", "connector", "off"] | None = None,
+        client_permission_resolver: _ClientPermissionPreflight | None = None,
+        _session_id: str | None = None,
+        _caller_getter: list[Callable[[], ClientToolCaller | None] | None]
+        | None = None,
+        _session_callers: dict[str, Callable[[], ClientToolCaller | None]]
+        | None = None,
+        _approval_reasons: dict[tuple[str | None, str, str, str | None], str]
+        | None = None,
+        _user_prompt_origins: dict[str | None, dict[str, None]] | None = None,
+        _user_prompt_exact_urls: dict[str | None, dict[str, None]] | None = None,
     ) -> None:
         self._tools = tools
         self._store = store
@@ -719,13 +1050,212 @@ class UnifiedPermissionResolver:
         # The shell every command of the session runs in, so the one whose
         # reading of a command's redirects counts.
         self._command_environment: CommandEnvironment = command_environment
-        # Scopes lazy ``ToolManager.available_tools`` evaluation (e.g.
-        # ``WebSearch.is_available``) so permission checks running off a request
-        # context keep the connection's API-key/CLI-OIDC policy.
-        self._api_key_policy: Callable[[], AbstractContextManager[None]] = (
-            api_key_policy or nullcontext
-        )
         self._permission_config = permission_config
+        self._web_fetch_source: Literal["local", "connector", "off"] | None = (
+            web_fetch_source
+        )
+        self._client_permission_resolver = client_permission_resolver
+        self._session_id: str | None = _session_id
+        self._caller_getter: list[Callable[[], ClientToolCaller | None] | None] = (
+            _caller_getter if _caller_getter is not None else [None]
+        )
+        self._session_callers: dict[str, Callable[[], ClientToolCaller | None]] = (
+            _session_callers if _session_callers is not None else {}
+        )
+        self._approval_reasons: dict[tuple[str | None, str, str, str | None], str] = (
+            _approval_reasons if _approval_reasons is not None else {}
+        )
+        self._user_prompt_origins: dict[str | None, dict[str, None]] = (
+            _user_prompt_origins if _user_prompt_origins is not None else {}
+        )
+        self._user_prompt_exact_urls: dict[str | None, dict[str, None]] = (
+            _user_prompt_exact_urls if _user_prompt_exact_urls is not None else {}
+        )
+        self._scoped_by_web_fetch_source: dict[
+            Literal["local", "connector", "off"], UnifiedPermissionResolver
+        ] = {}
+        self._scoped_by_session: dict[str, UnifiedPermissionResolver] = {}
+
+    def _active_root_session_id(self) -> str | None:
+        caller = self._active_caller()
+        return caller.root_session_id if caller is not None else None
+
+    @staticmethod
+    def _record_bounded(
+        buckets: dict[str | None, dict[str, None]], root_id: str | None, value: str
+    ) -> None:
+        bucket = buckets.get(root_id)
+        if bucket is None:
+            if len(buckets) >= _USER_PROMPT_ROOTS_LIMIT:
+                del buckets[next(iter(buckets))]
+            bucket = {}
+            buckets[root_id] = bucket
+        if value in bucket:
+            del bucket[value]
+        elif len(bucket) >= _USER_PROMPT_URLS_LIMIT:
+            del bucket[next(iter(bucket))]
+        bucket[value] = None
+
+    def record_user_prompt_urls(
+        self, text: str, *, root_session_id: str | None = None
+    ) -> None:
+        """Record HTTP(S) URLs written directly by the user so reading/navigating
+        those exact URLs in the browser does not re-prompt.
+
+        Scoped by ``root_session_id`` so ``/clear`` starts fresh while subagents
+        in the same conversation inherit the user's pasted URLs.
+        """
+        if not text:
+            return
+        root_id = (
+            root_session_id
+            if root_session_id is not None
+            else self._active_root_session_id()
+        )
+        for match in _USER_PROMPT_URL_RE.finditer(text):
+            candidate = _strip_trailing_url_punct(match.group(0))
+            normalized = _normalize_exact_http_url(candidate)
+            if normalized is None:
+                continue
+            exact_url, origin = normalized
+            self._record_bounded(self._user_prompt_exact_urls, root_id, exact_url)
+            self._record_bounded(self._user_prompt_origins, root_id, origin)
+
+    def bind_caller(
+        self,
+        session_id: str | Callable[[], str],
+        root_session_id: str | Callable[[], str],
+    ) -> None:
+        """Bind a lazy session identity resolver for client permission preflights."""
+
+        def _get() -> ClientToolCaller | None:
+            sid = session_id() if callable(session_id) else session_id
+            rid = root_session_id() if callable(root_session_id) else root_session_id
+            if not sid or not rid:
+                return None
+            return ClientToolCaller(session_id=sid, root_session_id=rid)
+
+        if isinstance(session_id, str) and session_id:
+            self._session_callers[session_id] = _get
+        self._caller_getter[0] = _get
+
+    def for_session(self, session_id: str) -> UnifiedPermissionResolver:
+        """Return a view pinned to ``session_id`` so forks, `/clear`, and
+        subagents resolve their own caller and isolate cached approval reasons.
+        """
+        if self._session_id == session_id:
+            return self
+        cached = self._scoped_by_session.get(session_id)
+        if cached is not None:
+            return cached
+        scoped = UnifiedPermissionResolver(
+            self._tools,
+            self._store,
+            self._config,
+            self._provided_names,
+            path_space=self._path_space,
+            command_environment=self._command_environment,
+            permission_config=self._permission_config,
+            web_fetch_source=self._web_fetch_source,
+            client_permission_resolver=self._client_permission_resolver,
+            _session_id=session_id,
+            _caller_getter=self._caller_getter,
+            _session_callers=self._session_callers,
+            _approval_reasons=self._approval_reasons,
+            _user_prompt_origins=self._user_prompt_origins,
+            _user_prompt_exact_urls=self._user_prompt_exact_urls,
+        )
+        self._scoped_by_session[session_id] = scoped
+        return scoped
+
+    def _active_caller(self) -> ClientToolCaller | None:
+        if self._session_id is not None:
+            session_getter = self._session_callers.get(self._session_id)
+            if session_getter is not None:
+                return session_getter()
+            fallback = self._caller_getter[0]
+            base = fallback() if fallback is not None else None
+            if base is not None:
+                return ClientToolCaller(
+                    session_id=self._session_id, root_session_id=base.root_session_id
+                )
+            return None
+        getter = self._caller_getter[0]
+        return getter() if getter is not None else None
+
+    def approval_reason(
+        self,
+        route: str,
+        arguments: Mapping[str, Any],
+        *,
+        origin: str | None = None,
+        session_id: str | None = None,
+    ) -> str | None:
+        """Last resolved client approval description for ``(session_id, route, arguments, origin)``."""
+        tool, digest = exact_call_key(route, dict(arguments))
+        sid = session_id if session_id is not None else self._session_id
+        found = self._approval_reasons.get((sid, tool, digest, origin))
+        if found is not None or sid is None:
+            return found
+        return self._approval_reasons.get((None, tool, digest, origin))
+
+    def _remember_approval_reason(
+        self,
+        route: str,
+        arguments: Mapping[str, Any],
+        origin: str | None,
+        reason: str | None,
+    ) -> None:
+        tool, digest = exact_call_key(route, dict(arguments))
+        caller = self._active_caller()
+        sid = self._session_id or (caller.session_id if caller is not None else None)
+        key = (sid, tool, digest, origin)
+        if reason is None:
+            self._approval_reasons.pop(key, None)
+            return
+        if key not in self._approval_reasons and len(self._approval_reasons) >= (
+            _CLIENT_APPROVAL_REASONS_LIMIT
+        ):
+            del self._approval_reasons[next(iter(self._approval_reasons))]
+        self._approval_reasons[key] = reason
+
+    def with_web_fetch_source(
+        self, source: Literal["local", "connector", "off"] | None
+    ) -> UnifiedPermissionResolver:
+        """Return a per-session scoped view sharing stores/tools with an immutable
+        ``web_fetch_source`` so forked or ``/clear`` sessions sharing one
+        ``UnifiedSessionContext`` never overwrite each other's fetch source.
+
+        Cached per ``source`` on the unscoped base resolver so repeated
+        derivations with the same ``web_fetch_source`` keep an identical
+        ``permission_resolver`` bound method (e.g. for model-only switches).
+        """
+        if self._web_fetch_source == source:
+            return self
+        if source is not None and self._web_fetch_source is None:
+            cached = self._scoped_by_web_fetch_source.get(source)
+            if cached is not None:
+                return cached
+        scoped = UnifiedPermissionResolver(
+            self._tools,
+            self._store,
+            self._config,
+            self._provided_names,
+            path_space=self._path_space,
+            command_environment=self._command_environment,
+            permission_config=self._permission_config,
+            web_fetch_source=source,
+            client_permission_resolver=self._client_permission_resolver,
+            _session_id=self._session_id,
+            _caller_getter=self._caller_getter,
+            _session_callers=self._session_callers,
+            _approval_reasons=self._approval_reasons,
+            _user_prompt_origins=self._user_prompt_origins,
+            _user_prompt_exact_urls=self._user_prompt_exact_urls,
+        )
+        if source is not None and self._web_fetch_source is None:
+            self._scoped_by_web_fetch_source[source] = scoped
+        return scoped
 
     @property
     def store(self) -> PermissionStore:
@@ -759,19 +1289,22 @@ class UnifiedPermissionResolver:
             self._provided_names,
             path_space=self._path_space,
             command_environment=self._command_environment,
-            api_key_policy=self._api_key_policy,
             permission_config=permission_config,
+            web_fetch_source=self._web_fetch_source,
+            client_permission_resolver=self._client_permission_resolver,
+            _session_id=self._session_id,
+            _caller_getter=self._caller_getter,
+            _session_callers=self._session_callers,
+            _approval_reasons=self._approval_reasons,
+            _user_prompt_origins=self._user_prompt_origins,
+            _user_prompt_exact_urls=self._user_prompt_exact_urls,
         )
-
-    def _available_tools(self) -> Mapping[str, type[BaseTool]]:
-        with self._api_key_policy():
-            return self._tools.available_tools
 
     def vibe_tool_names(self, builtin: str) -> tuple[str, ...]:
         sources = RUST_BUILTIN_TOOL_SOURCES.get(
             cast(RustRuntimeBuiltinToolName, builtin), frozenset()
         )
-        available = self._available_tools()
+        available = self._tools.available_tools
         return tuple(sorted(name for name in sources if name in available))
 
     async def resolve(
@@ -785,12 +1318,22 @@ class UnifiedPermissionResolver:
         outcome = await self._resolve(builtin, arguments)
         if outcome.decision == "deny":
             return outcome
+        if self._provided_names.is_origin_scoped_client(builtin):
+            # Origin-scoped client tools rely solely on per-origin ApprovedRule
+            # grants; origin-less call_remembered_by would bypass origin
+            # isolation for identical arguments like `{}` or `{"ref": "e1"}`.
+            return replace(
+                outcome, call_remembered_by=frozenset(), tool_remembered_by=frozenset()
+            )
         tool, digest = exact_call_key(builtin, dict(arguments))
         return replace(
             outcome,
             call_remembered_by=self._store.sessions_remembering(tool, digest),
             tool_remembered_by=frozenset()
-            if builtin in RUST_BUILTIN_TOOL_SOURCES
+            if (
+                builtin in RUST_BUILTIN_TOOL_SOURCES
+                or builtin in _CALL_SCOPED_PROVIDED_TOOLS
+            )
             else self._store.sessions_remembering(builtin, ""),
         )
 
@@ -802,7 +1345,7 @@ class UnifiedPermissionResolver:
         The harness checks every call that may run for protected paths, writes
         outside the writable roots and risky git pushes, even when this resolver
         allows it, so each one carries whether its shell line is on the
-        read-only allowlist, its redirects from a root and its push hold.
+        read-only allowlist, its redirects from a root and its git hold.
         """
         if self._permission_config is not None:
             await self._permission_config.refresh()
@@ -823,7 +1366,7 @@ class UnifiedPermissionResolver:
             # The text goes to a process that may be an interactive shell.
             return replace(
                 outcome,
-                push_hold=_push_hold(
+                git_hold=_git_hold_of(
                     arguments.get("text"), powershell=self._uses_powershell
                 ),
                 secret_dump=self._process_write_secret_dump(arguments),
@@ -838,7 +1381,7 @@ class UnifiedPermissionResolver:
             shell_read_allowlisted=allowlisted,
             shell_write_paths=writes.paths,
             unplaced_shell_writes=writes.unplaced,
-            push_hold=_push_hold(command, powershell=self._uses_powershell),
+            git_hold=_git_hold_of(command, powershell=self._uses_powershell),
             secret_dump=self._secret_dump(builtin, command, arguments)
             if isinstance(command, str)
             else None,
@@ -890,7 +1433,10 @@ class UnifiedPermissionResolver:
         allowed = False
         async with self._store.lock:
             for name in names:
-                context = self._context_for(name, resolved[name])
+                # A tool's rules can read files (a shell command's git config).
+                context = await asyncio.to_thread(
+                    self._context_for, name, resolved[name]
+                )
                 fixed = _OUTCOME_BY_PERMISSION.get(context.permission)
                 if fixed == "deny":
                     return PermissionOutcome(decision="deny", reason=context.reason)
@@ -1008,9 +1554,34 @@ class UnifiedPermissionResolver:
             return {tool_grant_kind(gated_as)}
         return set()
 
-    async def _decide_provided(
+    def _builtin_open_url_denial(self, route: str) -> PermissionOutcome | None:
+        source = self._web_fetch_source
+        if source is None or not self._provided_names.is_builtin_open_url_route(route):
+            return None
+        if source == "off":
+            return PermissionOutcome(
+                decision="deny",
+                reason='Web fetch is disabled (`tools.web_fetch.source = "off"`).',
+            )
+        if source == "local":
+            return PermissionOutcome(
+                decision="deny",
+                reason=(
+                    "Local `web_fetch` is active; use `web_fetch` instead of"
+                    " `connector_web_search.open_url`."
+                ),
+            )
+        return None
+
+    async def _decide_provided(  # noqa: PLR0911 - one return per provided-tool branch
         self, route: str, arguments: Mapping[str, Any]
     ) -> PermissionOutcome:
+        if route == _WEB_FETCH_ROUTE:
+            return await self._decide_web_fetch(arguments)
+        if (open_url_denial := self._builtin_open_url_denial(route)) is not None:
+            return open_url_denial
+        if self._provided_names.is_origin_scoped_client(route):
+            return await self._decide_client_origin_tool(route, arguments)
         outcome = self._resolve_provided_tool(route)
         name = self._provided_names.resolve(route)
         if (
@@ -1023,20 +1594,305 @@ class UnifiedPermissionResolver:
             )
         ):
             return PermissionOutcome(decision="allow", allow_source="rule")
+        if name in _ASKED_ON_OTHERS_PULL_REQUESTS and outcome.decision != "deny":
+            return await self._decide_pull_request_switch(name, arguments)
         if outcome.decision != "allow":
             return outcome
         return _allowed(
             outcome.authorized_path, self._session_tool_grant(name, gated_as=route)
         )
 
+    def _web_fetch_config(self) -> WebFetchConfig:
+        raw = dict(self._tools._config.tools.get(WEB_FETCH_TOOL_NAME) or {})
+        permission_override = (
+            self._tools._permission_getter(WEB_FETCH_TOOL_NAME)
+            if self._tools._permission_getter
+            else None
+        )
+        if permission_override is not None:
+            raw["permission"] = permission_override.value
+        if "allowlist_extra" in raw:
+            extra = raw["allowlist_extra"]
+            base = raw.get("allowlist", [])
+            if not isinstance(extra, list):
+                return WebFetchConfig(source="off", permission=ToolPermission.NEVER)
+            if isinstance(base, list):
+                raw["allowlist"] = list(dict.fromkeys([*base, *extra]))
+        return parse_web_fetch_config(raw)
+
+    async def _decide_web_fetch(
+        self, arguments: Mapping[str, Any]
+    ) -> PermissionOutcome:
+        """Resolve ``vibe.web_fetch`` permissions purely syntactically (never DNS)."""
+        tool_config = self._web_fetch_config()
+        tool = self._web_fetch_tool(tool_config)
+        if tool_config.permission is ToolPermission.NEVER:
+            return PermissionOutcome(
+                decision="deny", reason="Tool 'web_fetch' is disabled."
+            )
+        try:
+            args = WebFetchArgs.model_validate(arguments)
+        except ValidationError:
+            return PermissionOutcome(decision="ask")
+
+        context = tool.resolve_permission(args)
+        if context is None:
+            # Malformed URL: ask unscoped so execution reports the error; grant()
+            # refuses to persist a global tool permission when unscoped.
+            return PermissionOutcome(decision="ask")
+
+        fixed = _OUTCOME_BY_PERMISSION.get(context.permission)
+        if fixed is not None:
+            if fixed == "deny":
+                return PermissionOutcome(decision="deny", reason=context.reason)
+            return _allowed(
+                None,
+                self._session_tool_grant(
+                    WEB_FETCH_TOOL_NAME, gated_as=_WEB_FETCH_ROUTE
+                ),
+            )
+        return await self._check_web_fetch_store(context)
+
+    def _web_fetch_tool(self, config: WebFetchConfig) -> BaseTool:
+        return WebFetch.from_config(lambda: config)
+
+    async def _check_web_fetch_store(
+        self, context: PermissionContext
+    ) -> PermissionOutcome:
+        if not context.required_permissions:
+            return PermissionOutcome(decision="ask", reason=context.reason)
+        granted_kinds: set[GrantScopeKind] = set()
+        async with self._store.lock:
+            uncovered = [
+                rp
+                for rp in context.required_permissions
+                if not self._granted(WEB_FETCH_TOOL_NAME, rp, granted_kinds)
+            ]
+        if uncovered:
+            return PermissionOutcome(
+                decision="ask",
+                required_permissions=tuple(
+                    rp.model_dump(mode="json", by_alias=True) for rp in uncovered
+                ),
+                reason=context.reason,
+            )
+        return _allowed(None, granted_kinds)
+
+    async def _decide_client_origin_tool(
+        self, route: str, arguments: Mapping[str, Any]
+    ) -> PermissionOutcome:
+        """Resolve an origin-scoped client tool via client preflight context.
+
+        Tool- or group-level ``never``/``always`` configuration settles before
+        contacting the client. Otherwise the client provides factual
+        ``(origin, target)`` metadata; missing or non-HTTP(S) origins fail
+        closed to an unscoped one-time prompt that can never grant globally.
+        """
+        tool_name = self._provided_names.resolve(route)
+        grant_key = self._provided_names.permission_group(route)
+        legacy_group = (
+            _LEGACY_BROWSER_PERMISSION_GROUP.get(route)
+            if grant_key == "browser"
+            else ("browser" if route in _LEGACY_BROWSER_PERMISSION_GROUP else None)
+        )
+        tool_cfg = self._tools.get_tool_config(
+            tool_name, default_permission=ToolPermission.ASK
+        )
+        group_cfg = (
+            self._tools.get_tool_config(
+                grant_key, default_permission=ToolPermission.ASK
+            )
+            if grant_key != tool_name
+            else tool_cfg
+        )
+        legacy_group_cfg = (
+            self._tools.get_tool_config(
+                legacy_group, default_permission=ToolPermission.ASK
+            )
+            if legacy_group is not None and legacy_group not in {tool_name, grant_key}
+            else None
+        )
+        if (
+            tool_cfg.permission is ToolPermission.NEVER
+            or group_cfg.permission is ToolPermission.NEVER
+            or (
+                legacy_group_cfg is not None
+                and legacy_group_cfg.permission is ToolPermission.NEVER
+            )
+        ):
+            return PermissionOutcome(
+                decision="deny", reason=f"Tool '{tool_name}' is permanently disabled"
+            )
+        if (
+            tool_cfg.permission is ToolPermission.ALWAYS
+            or group_cfg.permission is ToolPermission.ALWAYS
+            or (
+                legacy_group_cfg is not None
+                and legacy_group_cfg.permission is ToolPermission.ALWAYS
+            )
+        ):
+            legacy_grant = (
+                self._session_tool_grant(legacy_group, gated_as=route)
+                if legacy_group is not None
+                else set()
+            )
+            return _allowed(
+                None,
+                self._session_tool_grant(tool_name, gated_as=route)
+                | self._session_tool_grant(grant_key, gated_as=route)
+                | legacy_grant,
+            )
+        ctx = await self._preflight_client_permission(route, arguments)
+        origin = _normalize_client_origin(ctx.origin)
+        target = _sanitize_client_target(ctx.target)
+        reason = _client_approval_reason(target, origin)
+        if origin is None:
+            self._remember_approval_reason(route, arguments, None, reason)
+            return PermissionOutcome(decision="ask", reason=reason)
+        allowlist = {
+            *tool_cfg.allowlist,
+            *(group_cfg.allowlist if grant_key != tool_name else ()),
+            *(legacy_group_cfg.allowlist if legacy_group_cfg is not None else ()),
+        }
+        if any(
+            _normalize_client_origin(entry) == origin for entry in allowlist
+        ) or self._is_user_prompt_browser_read_allowed(route, arguments, origin):
+            return PermissionOutcome(decision="allow", allow_source="rule")
+        rp = RequiredPermission(
+            scope=PermissionScope.URL_PATTERN,
+            invocation_pattern=origin,
+            session_pattern=origin,
+            label=_client_origin_scope_label(grant_key, origin),
+            literal=True,
+        )
+        granted_kinds: set[GrantScopeKind] = set()
+        async with self._store.lock:
+            covered = (
+                self._granted(grant_key, rp, granted_kinds)
+                or (
+                    grant_key != tool_name
+                    and self._granted(tool_name, rp, granted_kinds)
+                )
+                or (
+                    legacy_group is not None
+                    and legacy_group not in {tool_name, grant_key}
+                    and self._granted(legacy_group, rp, granted_kinds)
+                )
+            )
+        if covered:
+            return _allowed(None, granted_kinds)
+        self._remember_approval_reason(route, arguments, origin, reason)
+        return PermissionOutcome(
+            decision="ask",
+            required_permissions=(rp.model_dump(mode="json", by_alias=True),),
+            reason=reason,
+        )
+
+    def _is_user_prompt_browser_read_allowed(
+        self, route: str, arguments: Mapping[str, Any], origin: str
+    ) -> bool:
+        """Auto-allow passive browser reads on domains the user pasted in their
+        prompt, and exact-URL ``browser.navigate`` to URLs they pasted.
+
+        Interactive mutations (``click``, ``type``, ``press_key``) still prompt
+        once per domain so prompt injection on a pasted page cannot act.
+        """
+        root_id = self._active_root_session_id()
+        origins = self._user_prompt_origins.get(root_id)
+        if not origins:
+            return False
+        if route in _USER_PROMPT_BROWSER_READ_ROUTES:
+            return origin in origins
+        if route == "browser.navigate":
+            action = arguments.get("action")
+            if action == "goto":
+                exact_urls = self._user_prompt_exact_urls.get(root_id)
+                normalized = _normalize_exact_http_url(arguments.get("url"))
+                return (
+                    exact_urls is not None
+                    and normalized is not None
+                    and normalized[1] == origin
+                    and normalized[0] in exact_urls
+                )
+            if action in {"reload", "back", "forward"}:
+                return origin in origins
+        return False
+
+    async def _preflight_client_permission(
+        self, route: str, arguments: Mapping[str, Any]
+    ) -> ClientToolPermissionContext:
+        if self._client_permission_resolver is None:
+            return ClientToolPermissionContext()
+        cache = _SCOPED_CLIENT_PREFLIGHT_CACHE.get()
+        cache_key = (
+            exact_call_key(route, dict(arguments)) if cache is not None else None
+        )
+        if cache is not None and cache_key is not None and cache_key in cache:
+            return cache[cache_key]
+        caller = self._active_caller()
+        try:
+            ctx = await self._client_permission_resolver(
+                route, cast(Mapping[str, JsonValue], arguments), caller
+            )
+        except Exception:
+            logger.warning(
+                "Client permission resolver for %s raised; failing closed",
+                route,
+                exc_info=True,
+            )
+            ctx = ClientToolPermissionContext()
+        if cache is not None and cache_key is not None:
+            cache[cache_key] = ctx
+        return ctx
+
+    async def _decide_pull_request_switch(
+        self, name: str, arguments: Mapping[str, Any]
+    ) -> PermissionOutcome:
+        # Asking in the conversation approves auto-fix or auto-merge on the
+        # user's own pull request, as the Desktop switches do. On one someone
+        # else opened, the session would push to their branch, merge it once
+        # approved, or cancel their auto-merge: that is asked on every call,
+        # whatever was configured or answered before.
+        configured = self._config.config.tools.get(name, {}).get("permission")
+        if configured == ToolPermission.ASK.value:
+            return PermissionOutcome(decision="ask")
+        if name == SET_PR_AUTO_FIX_TOOL_NAME and (
+            arguments.get("enabled", True) is False
+            or arguments.get("pull_request") is None
+        ):
+            # Auto-fix off only changes this session. Without a pull request,
+            # the call picks the session's and turns auto-fix on only if the
+            # user opened it.
+            return PermissionOutcome(decision="allow", allow_source="rule")
+        cwd = self._tool_path("file_system.read_file", None)
+        if await asyncio.to_thread(
+            authored_by_gh_account, arguments.get("pull_request"), cwd
+        ):
+            return PermissionOutcome(decision="allow", allow_source="rule")
+        return PermissionOutcome(decision="ask")
+
     def _secret_dump(
         self, builtin: str, command: str, arguments: Mapping[str, Any]
     ) -> str | None:
-        read = powershell_secret_dump if self._uses_powershell else shell_secret_dump
-        return read(
+        cwd = self._shell_cwd(builtin, arguments)
+        patterns = self._sensitive_file_patterns(builtin)
+        if self._uses_powershell:
+            return powershell_secret_dump(command, cwd=cwd, sensitive_patterns=patterns)
+        return shell_secret_dump(
             command,
-            cwd=self._shell_cwd(builtin, arguments),
-            sensitive_patterns=self._sensitive_file_patterns(builtin),
+            cwd=cwd,
+            sensitive_patterns=patterns,
+            tool_results=self._saved_outputs(),
+        )
+
+    def _saved_outputs(self) -> Path | None:
+        """Where this session's tool outputs are saved: its parent resolved,
+        as the guards compare paths, but not the folder itself, so a folder
+        replaced by a link fails their link check.
+        """
+        directory = self._tools.saved_outputs_dir
+        return (
+            None if directory is None else directory.parent.resolve() / directory.name
         )
 
     def _shell_cwd(self, builtin: str, arguments: Mapping[str, Any]) -> Path | None:
@@ -1075,6 +1931,7 @@ class UnifiedPermissionResolver:
             limit=arguments.get("limit", "default"),
             resolved=self._tool_path("file_system.read_file", path),
             sensitive_patterns=self._sensitive_file_patterns("file_system.read_file"),
+            tool_results=self._saved_outputs(),
         )
 
     def _tool_path(self, builtin: str, raw: str | None) -> Path | None:
@@ -1154,10 +2011,14 @@ class UnifiedPermissionResolver:
     def _resolve_provided_tool(self, route: str) -> PermissionOutcome:
         """A provided tool has no call-scoped rules, so its permission is the verdict.
 
-        A client's own tool runs on the client's authority and is never asked
-        about, as on the direct path, where it is not gated at all.
+        Client tools default to running on the client's own authority unless they
+        declare ``default_permission="ask"``, in which case they go through Vibe's
+        ordinary per-tool permission resolution and grants.
         """
-        if self._provided_names.runs_on_client(route) or route in _PINNED_ALLOWED:
+        if (
+            self._provided_names.runs_unasked_on_client(route)
+            or route in _PINNED_ALLOWED
+        ):
             return PermissionOutcome(decision="allow")
         return self.resolve_provided_tool_name(self._provided_names.resolve(route))
 
@@ -1167,14 +2028,24 @@ class UnifiedPermissionResolver:
         For a tool that has no route to resolve, such as an MCP tool only its
         MCP App may call: its name follows the scheme its routed siblings use.
         """
-        permission = self._tools.get_tool_config(
-            name,
-            default_permission=(
-                ToolPermission.ALWAYS
-                if name in _ALLOWED_BY_DEFAULT
-                else ToolPermission.ASK
-            ),
-        ).permission
+        if name == WEB_SEARCH_TOOL_NAME:
+            live_config = (
+                self._permission_config.config
+                if self._permission_config is not None
+                else self._config.config
+            )
+            permission = effective_web_search_permission(
+                live_config, session_permission=self._store.get_tool_permission(name)
+            )
+        else:
+            permission = self._tools.get_tool_config(
+                name,
+                default_permission=(
+                    ToolPermission.ALWAYS
+                    if name in _ALLOWED_BY_DEFAULT
+                    else ToolPermission.ASK
+                ),
+            ).permission
         match permission:
             case ToolPermission.ALWAYS:
                 return PermissionOutcome(decision="allow")
@@ -1235,6 +2106,9 @@ class UnifiedPermissionResolver:
 
     def follow_widened_roots(self, roots: Callable[[], Sequence[Path]]) -> None:
         self._tools.follow_widened_roots(roots)
+
+    def read_saved_outputs(self, directory: Path) -> None:
+        self._tools.read_saved_outputs(directory)
 
     def _start_cwd_refusal(self, name: str, cwd: object) -> PermissionContext | None:
         """Refuse a start run from outside the working directory, if the policy does.
@@ -1394,12 +2268,25 @@ class UnifiedPermissionResolver:
         record = GrantRecord()
         if builtin not in RUST_BUILTIN_TOOL_SOURCES:
             name = self._provided_names.resolve(builtin)
-            if name == MOVE_TO_PROJECT_TOOL_NAME and not required_permissions:
-                # Approving one untrusted folder must not approve them all: the
-                # answer releases this move only.
+            if name in _NEVER_REMEMBERED:
                 return record
+            origin_scoped = self._provided_names.is_origin_scoped_client(builtin)
+            if (
+                origin_scoped
+                or builtin in _CALL_SCOPED_PROVIDED_TOOLS
+                or name == MOVE_TO_PROJECT_TOOL_NAME
+            ) and not required_permissions:
+                # Approving an unscoped call (e.g. malformed web_fetch URL,
+                # blank/unverified client origin, or untrusted folder move)
+                # must never grant the whole tool globally.
+                return record
+            grant_key = (
+                self._provided_names.permission_group(builtin)
+                if origin_scoped
+                else name
+            )
             return await self._record_grant(
-                name, required_permissions, permanent=permanent
+                grant_key, required_permissions, permanent=permanent
             )
         if not required_permissions and (
             builtin in _FALLBACK_SCOPES or builtin in PROCESS_UNGATED_BUILTINS
@@ -1440,7 +2327,12 @@ class UnifiedPermissionResolver:
         """
         if not permanent:
             return self._remember(name, required_permissions)
-        saved, left = await self._persist(name, required_permissions)
+        try:
+            saved, left = await self._persist(name, required_permissions)
+        except (ConfigMergeError, InvalidConfigError, UnusedConfigKeysError) as exc:
+            # The config no longer loads: keep the grant for the session only.
+            logger.warning("Failed to persist the grant for %s: %s", name, exc)
+            return self._remember(name, required_permissions)
         if left is None:
             return saved
         return saved.merged(self._remember(name, left))
@@ -1483,7 +2375,7 @@ class UnifiedPermissionResolver:
         return tool_class._get_tool_config_class()()
 
     def _allowlist_scopes(self, name: str) -> frozenset[PermissionScope]:
-        tool_class = self._available_tools().get(name)
+        tool_class = self._tools.available_tools.get(name)
         if tool_class is None:
             # A provided tool has no class here to ask, and its allowlist is read
             # by whichever catalogue published it. Persist as before.
@@ -1568,6 +2460,8 @@ class UnifiedPermissionResolver:
         )
 
 
+normalize_client_origin = _normalize_client_origin
+
 __all__ = [
     "ALLOWLIST_EXEMPTED_BUILTINS",
     "PROCESS_UNGATED_BUILTINS",
@@ -1579,6 +2473,7 @@ __all__ = [
     "SavedGrant",
     "ShellWrites",
     "UnifiedPermissionResolver",
+    "normalize_client_origin",
     "shell_line_read_allowlisted",
     "shell_writes",
 ]

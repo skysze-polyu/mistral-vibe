@@ -149,7 +149,13 @@ class Session(SessionModel):
     root_session_id: SessionId
     parent_session_id: SessionId | None = None
     title: str | None = None
-    preview: str = ""
+    preview: str = Field(
+        default="",
+        description=(
+            "The text of the first user prompt that holds text, on one line and cut to"
+            " 200 characters; empty until there is one."
+        ),
+    )
     status: SessionStatus | UnknownValue
     termination: Termination | None = None
     created_at: UnixMs
@@ -256,7 +262,8 @@ class SessionState(SessionModel):
             "context and of its successful compactions, including compactions between Turns. "
             "Discarded replies, subagents and calls made outside the runtime are not counted, so "
             "it can be lower than the usage the provider reports. Absent until the runtime "
-            "reports any usage. Filled for local Sessions; a deployed agent leaves it absent."
+            "reports any usage, and in a deployed agent's Session whose Agents API does not "
+            "ask for it."
         ),
     )
     context_tokens: Annotated[int, Field(ge=0)] | None = Field(
@@ -268,7 +275,8 @@ class SessionState(SessionModel):
             "the model context, the size the runtime compares with its compaction threshold. "
             "Absent when the runtime has no measurement, for example before the first reply, in "
             "a new or forked Session, after a compaction, or after a change of the model or its "
-            "settings. Filled for local Sessions; a deployed agent leaves it absent."
+            "settings, and in a deployed agent's Session whose Agents API does not ask for "
+            "it."
         ),
     )
     background_processes: list[BackgroundProcess] = Field(

@@ -25,7 +25,7 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import logging
 import os
@@ -40,6 +40,7 @@ from pydantic import ValidationError
 from vibe.agents import AgentType
 from vibe.app_server._agent_types import (
     AgentToolCatalogue,
+    AgentToolsFactory,
     AgentTypeRejection,
     AgentTypeSource,
     ResolvedAgentTypes,
@@ -96,6 +97,7 @@ from vibe.core.plugins.remote import (
 )
 from vibe.core.plugins.unsupported import UnsupportedPart, unsupported_note
 from vibe.core.skills.models import SkillInfo, SkillScope
+from vibe.utils.session_environment import fallback_cwd
 
 if TYPE_CHECKING:
     from pydantic import JsonValue
@@ -119,6 +121,7 @@ if TYPE_CHECKING:
     )
     from vibe.app_server._plugin_mcp import PluginMCPCatalog
     from vibe.app_server._sandbox_skills import SandboxSkills
+    from vibe.app_server._unified_harness_backend_adapter import UnifiedSessionContext
     from vibe.app_server._workspace_assets import WorkspaceAssetsCache
     from vibe.core.config.models import MCPServer
     from vibe.core.platform_auth import PlatformCredentialFactory
@@ -220,7 +223,7 @@ async def resolve_session_plugins(
     return SessionPlugins(
         materialized=materialized,
         snapshot=build_snapshot(materialized),
-        workdir=harness_files.cwd or Path.cwd(),
+        workdir=harness_files.cwd or fallback_cwd(),
     )
 
 
@@ -273,6 +276,26 @@ async def resolve_plugin_hooks(
         workspace_assets,
     )
     return resolution.runtime_hooks
+
+
+async def resolve_plugin_mcp_servers(
+    harness_files: HarnessFilesManager,
+    *,
+    config_orchestrator: ConfigOrchestrator[VibeConfigSchema],
+    builtin_plugin_roots: Sequence[Path],
+    credentials: PlatformCredentialFactory | None = None,
+    workspace_assets: WorkspaceAssetsCache | None = None,
+) -> tuple[PluginMCPServerDefinition, ...]:
+    """The MCP servers installed plugins declare, for listing: none is connected."""
+    resolution = await asyncio.to_thread(
+        _resolve_installed,
+        harness_files,
+        config_orchestrator,
+        list(builtin_plugin_roots),
+        credentials,
+        workspace_assets,
+    )
+    return resolution.mcp_servers
 
 
 async def resolve_plugin_skills(
@@ -502,7 +525,7 @@ class UnifiedPluginProvider:
         plugin_mcp: PluginMCPCatalog | None = None,
         connector_registry: ConnectorRegistry | None = None,
         harness_files: HarnessFilesManager | None = None,
-        agent_tools: Callable[[], AgentToolCatalogue] | None = None,
+        agent_tools: AgentToolsFactory | None = None,
         agent_types: Callable[[], Sequence[AgentTypeSource]] | None = None,
         agent_rejections: Callable[[], Sequence[AgentTypeRejection]] | None = None,
         builtin_plugin_roots: list[Path] | None = None,
@@ -785,6 +808,10 @@ class UnifiedPluginProvider:
                 else reconcile_plugin_routes(published, materialized)
             ),
         )
+        # Off the event loop: it lists each plugin's Views folder.
+        contexts = await asyncio.to_thread(
+            core_plugins, bound, supported_parts=self._supported_parts
+        )
         if self._sandbox_skills is not None:
             await self._sandbox_skills.install(materialized.resolution.skills.values())
         for observer in self._observers:
@@ -826,7 +853,9 @@ class UnifiedPluginProvider:
                         )
         # Derived, never published: the lock records this resolve, not the
         # ghosts the bound catalogue carries. A restore discards these anyway.
-        return snapshot_bytes(derived), self._project(bound)
+        return snapshot_bytes(derived), self._project(
+            bound, contexts, session_id=session_id
+        )
 
     def client_tool_groups(self, session_id: str) -> list[RustToolGroupDefinition]:
         """The client tool groups the plugins bound to ``session_id`` let it call."""
@@ -843,8 +872,17 @@ class UnifiedPluginProvider:
         """
         self._client_tools_in_core = in_core
 
-    def core_plugins(self, bound: SessionPlugins) -> list[RustPluginContextDefinition]:
-        definitions = core_plugins(bound, supported_parts=self._supported_parts)
+    def core_plugins(
+        self,
+        bound: SessionPlugins,
+        contexts: list[RustPluginContextDefinition] | None = None,
+    ) -> list[RustPluginContextDefinition]:
+        """``contexts``: what the module's ``core_plugins`` built for this ``bound``."""
+        definitions = (
+            core_plugins(bound, supported_parts=self._supported_parts)
+            if contexts is None
+            else contexts
+        )
         if self._client_tool_groups is None or not self._client_tools_in_core:
             return definitions
         groups = {group.name: group for group in self._client_tool_groups(bound)}
@@ -863,14 +901,29 @@ class UnifiedPluginProvider:
             for definition in definitions
         ]
 
-    def _project(self, bound: SessionPlugins) -> SessionPluginProjection:
+    def agent_types(
+        self, bound: SessionPlugins, *, session_id: str | None = None
+    ) -> SessionPluginProjection:
+        """The agent types ``bound`` and the agents folders declare, with each
+        one's per-call resolver, resolved as a bind resolves them, from the
+        agent files as the last rescan (``config/reload``) read them.
+        """
+        return self._project(bound, session_id=session_id)
+
+    def _project(
+        self,
+        bound: SessionPlugins,
+        contexts: list[RustPluginContextDefinition] | None = None,
+        *,
+        session_id: str | None = None,
+    ) -> SessionPluginProjection:
         # Both halves out of the same resolve: an advertised agent type with no
         # profile is a name the model can call and the Runtime cannot spawn.
         from mistralai_vibe_local_harness.vibe.plugins import SessionPluginProjection
 
         skills = bound.materialized.resolution.skills
         definitions = project_model_invocable_plugin_contexts(
-            self.core_plugins(bound), skills
+            self.core_plugins(bound, contexts), skills
         )
         if self._sandbox_skills is not None:
             from vibe.app_server._sandbox_skills import relocate_plugin_contexts
@@ -898,7 +951,14 @@ class UnifiedPluginProvider:
                 definitions=definitions,
                 rejected_agent_types=_rejected_agent_types(unloaded),
             )
-        tools = self._agent_tools()
+        tools = self._agent_tools(session_id)
+        if "skill" in tools.available:
+            plugin_skill_names = frozenset(
+                skill.name
+                for definition in definitions
+                for skill in definition.capabilities.skills
+            )
+            tools = replace(tools, loadable_skills=plugin_skill_names)
         # A plugin advertises its agent types inside its own capabilities,
         # which this module cannot edit, so a workspace agent cannot take a
         # name a plugin claims without the model reading one owner's
@@ -1202,6 +1262,51 @@ class UnifiedPluginProvider:
 
     def _discard_runtime_files(self, session_id: str) -> None:
         shutil.rmtree(self._data_root(session_id) / ".runtime", ignore_errors=True)
+
+
+class AgentTypesCache:
+    """A Session's ``UnifiedPluginProvider.agent_types``, resolved again only
+    once something it reads is replaced: the context (a move), its
+    configuration (a write or a reload), its bound plugins, or the subagents
+    its agents folders declare (a reload's rescan).
+
+    The target runtime's approval gate and price limit read it at each
+    subagent call, which a resolve per call would slow down; a local Session
+    resolves once per bind.
+    """
+
+    def __init__(self) -> None:
+        self._read: tuple[object, ...] = ()
+        self._session_id: str | None = None
+        self._projection: SessionPluginProjection | None = None
+
+    def __call__(
+        self, context: UnifiedSessionContext, *, session_id: str | None = None
+    ) -> SessionPluginProjection:
+        read = (
+            context,
+            context.config_orchestrator.config,
+            context.plugins,
+            *context.agents.get_subagents(),
+        )
+        if (
+            self._projection is None
+            or self._session_id != session_id
+            or len(read) != len(self._read)
+            or any(
+                now is not before for now, before in zip(read, self._read, strict=True)
+            )
+        ):
+            self._projection = (
+                context.plugin_provider.agent_types(context.plugins)
+                if session_id is None
+                else context.plugin_provider.agent_types(
+                    context.plugins, session_id=session_id
+                )
+            )
+            self._read = read
+            self._session_id = session_id
+        return self._projection
 
 
 def _write_record(recorded: Path, content: str | None) -> None:

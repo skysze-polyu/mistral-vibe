@@ -13,6 +13,7 @@ pub use super::pending::Pending;
 use crate::server::Request;
 use crate::server::RpcError;
 
+mod initialized;
 mod replay;
 mod stub;
 mod wire;
@@ -126,6 +127,8 @@ pub struct Client {
     server_pid: AtomicU32,
     /// Server-bound CLI auth mechanism: 0 unset, 1 `api_key`, 2 `oidc`.
     cli_auth_mechanism: AtomicU8,
+    /// The `!` shell's quoting syntax from `initialize`: 0 unnamed, else `ShellSyntax`.
+    shell_syntax: AtomicU8,
 }
 
 /// How to launch the backend; defaults to `uv run --quiet --python
@@ -142,6 +145,18 @@ pub struct Launch {
 /// loads the CLI's own built-in plugin (`vibe-cli`), which other clients of the
 /// app server do not get.
 pub const DEFAULT_APP_SERVER_ARGS: &[&str] = &["--cli-plugins"];
+
+/// Tells the app-server not to load the target runtime before serving, for a
+/// command that opens no Session.
+pub const NO_TARGET_PRELOAD_ARG: &str = "--no-target-preload";
+
+impl Launch {
+    /// The same launch, for a command that opens no Session.
+    pub fn without_target_preload(mut self) -> Self {
+        self.args.push(NO_TARGET_PRELOAD_ARG.to_owned());
+        self
+    }
+}
 
 /// uv python request forcing a GIL build of a supported CPython: uv may select a
 /// free-threaded build, for which the locked dependencies ship no wheels.
@@ -275,8 +290,7 @@ impl Client {
         self.shutdown_requested.load(Ordering::Relaxed)
     }
 
-    /// Close child stdin after queued frames, so the server sees EOF and exits.
-    /// The writer queue is unbounded, so this never blocks shutdown.
+    /// Close the transport after queued frames: a private server exits, a shared one drops this client.
     pub async fn close_stdin(&self) {
         self.shutdown_requested.store(true, Ordering::Relaxed);
         let _ = self.to_writer.send(None);

@@ -21,6 +21,7 @@ import tomli_w
 
 from tests.conftest import build_test_vibe_config
 from tests.stubs.fake_config_orchestrator import FakeConfigOrchestrator
+from vibe.core.config.default_orchestrator import build_default_orchestrator
 from vibe.core.config.harness_files import HarnessFilesManager
 from vibe.core.tools.manager import ToolManager
 from vibe.core.tools.models import ApprovedRule, PermissionScope, ToolPermission
@@ -34,8 +35,13 @@ pytest.importorskip("mistralai_vibe_local_harness.vibe")
 # at module scope -- it builds `PermissionOutcome`, so importing the resolver is
 # importing it. `mistralai-vibe-local-harness` is an optional extra, and an environment
 # without it must skip this module rather than fail to collect it.
+from vibe.app_server import _unified_permissions as permissions_module
 from vibe.app_server._approval_permissions import with_grant_scope
+from vibe.app_server._grant_scope_text import grant_scope_text
 from vibe.app_server._local_projects import LocalProjectStore
+from vibe.app_server._pr_archive_on_merge import SET_PR_ARCHIVE_ON_MERGE_TOOL_NAME
+from vibe.app_server._pr_auto_fix import SET_PR_AUTO_FIX_TOOL_NAME
+from vibe.app_server._pr_auto_merge import SET_PR_AUTO_MERGE_TOOL_NAME
 from vibe.app_server._project_moves import (
     LIST_PROJECTS_TOOL_NAME,
     MOVE_TO_PROJECT_TOOL_NAME,
@@ -737,6 +743,69 @@ async def test_a_permanent_grant_keeps_allowlist_entries_another_session_saved(
 
 
 @pytest.mark.asyncio
+async def test_a_permanent_grant_holds_for_the_session_when_the_config_file_turned_invalid(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    # Prepare
+    orchestrator = await build_default_orchestrator()
+    store = PermissionStore()
+    manager = ToolManager(
+        lambda: orchestrator.config,
+        defer_mcp=True,
+        cwd=tmp_path,
+        harness_files=HarnessFilesManager().for_session(tmp_path),
+        permission_getter=store.get_tool_permission,
+    )
+    resolver = UnifiedPermissionResolver(manager, store, orchestrator)
+    outcome = await resolver.resolve("file_system.bash", {"command": "npm test"})
+    config_file = config_dir / "config.toml"
+    invalid = 'outside_workdir = "allow"\n' + config_file.read_text(encoding="utf-8")
+    config_file.write_text(invalid, encoding="utf-8")
+
+    # Do
+    await resolver.grant("file_system.bash", _granted(outcome), permanent=True)
+
+    # Assert
+    again = await resolver.resolve("file_system.bash", {"command": "npm test"})
+    assert again.decision == "allow"
+    assert config_file.read_text(encoding="utf-8") == invalid
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "invalid_prefix",
+    ['outside_workdir = "allow"\n', "strict_config = true\nunknown_setting = 1\n"],
+)
+async def test_a_permanent_grant_already_saved_holds_when_the_config_file_turned_invalid(
+    tmp_path: Path, config_dir: Path, invalid_prefix: str
+) -> None:
+    # Prepare
+    orchestrator = await build_default_orchestrator()
+    store = PermissionStore()
+    manager = ToolManager(
+        lambda: orchestrator.config,
+        defer_mcp=True,
+        cwd=tmp_path,
+        harness_files=HarnessFilesManager().for_session(tmp_path),
+        permission_getter=store.get_tool_permission,
+    )
+    resolver = UnifiedPermissionResolver(manager, store, orchestrator)
+    outcome = await resolver.resolve("file_system.bash", {"command": "npm test"})
+    await resolver.grant("file_system.bash", _granted(outcome), permanent=True)
+    config_file = config_dir / "config.toml"
+    invalid = invalid_prefix + config_file.read_text(encoding="utf-8")
+    config_file.write_text(invalid, encoding="utf-8")
+
+    # Do
+    await resolver.grant("file_system.bash", _granted(outcome), permanent=True)
+
+    # Assert
+    again = await resolver.resolve("file_system.bash", {"command": "npm test"})
+    assert again.decision == "allow"
+    assert config_file.read_text(encoding="utf-8") == invalid
+
+
+@pytest.mark.asyncio
 @pytest.mark.skipif(
     sys.platform == "win32", reason="Windows refuses to delete the process cwd"
 )
@@ -1194,6 +1263,740 @@ async def test_an_unrouted_provided_tool_falls_back_to_its_route(
 
 
 @pytest.mark.asyncio
+async def test_client_tools_with_ask_default_permission_gate_and_grant(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A resolver with client groups ``desktop`` (all always) and
+    ``browser`` (``browser.open`` always, ``browser.click``/``browser.read`` ask),
+    and ``browser.type`` configured ``never``.
+    *Do*: Resolve each route, adopt into a second resolver, grant ``browser.click``
+    for the session, then permanently.
+    *Assert*: Always client routes run unasked; ask routes ask, respect ``never``,
+    preserve their ask set across ``adopt()``, and honor session + permanent grants.
+    """
+    resolver, orchestrator = _resolver(
+        tmp_path, **{"browser.type": {"permission": "never"}}
+    )
+    resolver.provided_names.register_client_groups(
+        ["desktop", "browser"],
+        ask_routes=("browser.click", "browser.read", "browser.type"),
+    )
+
+    assert (await resolver.resolve("desktop.focus", {})).decision == "allow"
+    assert (await resolver.resolve("browser.open", {})).decision == "allow"
+    assert (await resolver.resolve("browser.click", {})).decision == "ask"
+    assert (await resolver.resolve("browser.read", {})).decision == "ask"
+    assert (await resolver.resolve("browser.type", {})).decision == "deny"
+
+    adopted, _ = _resolver(tmp_path)
+    adopted.provided_names.adopt(resolver.provided_names)
+    assert (await adopted.resolve("browser.open", {})).decision == "allow"
+    assert (await adopted.resolve("browser.click", {})).decision == "ask"
+
+    await resolver.grant("browser.click", (), permanent=False)
+    assert (await resolver.resolve("browser.click", {})).decision == "allow"
+    assert (await resolver.resolve("browser.read", {})).decision == "ask"
+
+    await resolver.grant("browser.read", (), permanent=True)
+    assert orchestrator.config.tools["browser.read"]["permission"] == (
+        ToolPermission.ALWAYS.value
+    )
+    assert (await resolver.resolve("browser.read", {})).decision == "allow"
+
+
+@pytest.mark.asyncio
+async def test_origin_scoped_client_tools_group_by_read_and_action_per_origin(
+    tmp_path: Path,
+) -> None:
+    """Origin-scoped client tools share grants within their declared permission
+    group (``browser.read`` vs ``browser.action``) per canonical HTTP(S) origin,
+    record sanitized target+origin approval reasons, and fail closed when no
+    valid HTTP(S) origin can be resolved.
+    """
+    from vibe.app_server._approval_permissions import with_grant_scope
+    from vibe.app_server._client_provided_tools import ClientToolPermissionContext
+    from vibe.app_server._effect_models import EffectCallDisplay, GenericEffectDetail
+    from vibe.app_server.models import (
+        ApprovalCallbackDetail,
+        ApprovalDecisionType,
+        GrantScope,
+        GrantScopeKind,
+    )
+
+    current: dict[str, str | None] = {
+        "origin": "https://GitHub.COM:443/org/repo",
+        "target": 'Read "Repo"',
+    }
+
+    async def preflight(
+        _route: str, _args: Any, _caller: Any
+    ) -> ClientToolPermissionContext:
+        return ClientToolPermissionContext(
+            origin=current["origin"], target=current["target"]
+        )
+
+    base_resolver, orchestrator = _resolver(
+        tmp_path, **{"browser.press_key": {"permission": "never"}}
+    )
+    resolver = UnifiedPermissionResolver(
+        base_resolver._tools,
+        base_resolver.store,
+        orchestrator,
+        base_resolver.provided_names,
+        client_permission_resolver=preflight,
+    )
+    resolver.bind_caller("child", "root")
+    resolver.provided_names.register_client_groups(
+        ["browser"],
+        ask_routes=(
+            "browser.read",
+            "browser.snapshot",
+            "browser.click",
+            "browser.type",
+            "browser.press_key",
+        ),
+        origin_scoped_routes=(
+            "browser.read",
+            "browser.snapshot",
+            "browser.click",
+            "browser.type",
+            "browser.press_key",
+        ),
+        permission_groups={
+            "browser.read": "browser.read",
+            "browser.snapshot": "browser.read",
+            "browser.click": "browser.action",
+            "browser.type": "browser.action",
+            "browser.press_key": "browser.action",
+        },
+    )
+
+    # Read asks scoped to canonical origin and stores reason keyed by session + origin.
+    read_ask = await resolver.resolve("browser.read", {})
+    assert read_ask.decision == "ask"
+    assert read_ask.reason == 'Read "Repo" on https://github.com'
+    assert read_ask.call_remembered_by == frozenset()
+    assert (
+        resolver.approval_reason(
+            "browser.read", {}, origin="https://github.com", session_id="child"
+        )
+        == 'Read "Repo" on https://github.com'
+    )
+    assert (
+        resolver.approval_reason(
+            "browser.read", {}, origin="https://bank.com", session_id="child"
+        )
+        is None
+    )
+    assert (
+        resolver.approval_reason(
+            "browser.read", {}, origin="https://github.com", session_id="other"
+        )
+        is None
+    )
+
+    # A spoofed target label embedding the origin as a prefix still appends
+    # the real canonical origin unconditionally.
+    current["target"] = 'Click "https://github.com.evil.com"'
+    spoof_ask = await resolver.resolve("browser.click", {"ref": "e8"})
+    assert (
+        spoof_ask.reason == 'Click "https://github.com.evil.com" on https://github.com'
+    )
+    current["target"] = 'Read "Repo"'
+    assert len(read_ask.required_permissions) == 1
+    rp_read = RequiredPermission.model_validate(read_ask.required_permissions[0])
+    assert rp_read.invocation_pattern == "https://github.com"
+    assert rp_read.label == "reading https://github.com"
+
+    # Malformed / spoofable origins (port 0, whitespace, control/bidi chars, overlong) fail closed.
+    for bad_origin in (
+        "https://github.com:0",
+        "https://git hub.com",
+        "https://github.com\x00.evil.com",
+        "https://github.com\u202e.evil.com",
+        "https://" + "a" * 5000 + ".com",
+    ):
+        current["origin"] = bad_origin
+        bad_ask = await resolver.resolve("browser.click", {"ref": "e9"})
+        assert bad_ask.decision == "ask"
+        assert bad_ask.required_permissions == ()
+    current["origin"] = "https://GitHub.COM:443/org/repo"
+
+    # Session grant on browser.read covers browser.snapshot on same origin,
+    # NOT browser.click on same origin and NOT browser.read on another origin.
+    await resolver.grant("browser.read", [rp_read], permanent=False)
+    assert (await resolver.resolve("browser.snapshot", {})).decision == "allow"
+
+    current["target"] = 'Click button "Delete"'
+    click_ask = await resolver.resolve("browser.click", {"ref": "e4"})
+    assert click_ask.decision == "ask"
+    assert click_ask.reason == 'Click button "Delete" on https://github.com'
+    rp_action = RequiredPermission.model_validate(click_ask.required_permissions[0])
+    assert rp_action.label == "interacting with https://github.com"
+
+    # Permanent grant on browser.action persists origin under allowlist_extra,
+    # allows browser.type on same origin, still denies never-configured press_key,
+    # and still asks on another origin.
+    await resolver.grant("browser.click", [rp_action], permanent=True)
+    assert orchestrator.config.tools["browser.action"]["allowlist_extra"] == [
+        "https://github.com"
+    ]
+    assert "permission" not in orchestrator.config.tools["browser.action"]
+    assert (await resolver.resolve("browser.type", {"ref": "e5"})).decision == "allow"
+    assert (
+        await resolver.resolve("browser.press_key", {"key": "Enter"})
+    ).decision == "deny"
+
+    current["origin"] = "https://bank.com"
+    current["target"] = 'Click button "Transfer"'
+    assert (await resolver.resolve("browser.read", {})).decision == "ask"
+    assert (await resolver.resolve("browser.click", {"ref": "e1"})).decision == "ask"
+
+    # Non-HTTP(S) origin fails closed: unscoped ask, grant refuses global allow,
+    # stale unscoped target is cleared when a later preflight returns None,
+    # and with_grant_scope strips remembering choices.
+    current["origin"] = "about:blank"
+    current["target"] = 'Click "Sign in"'
+    blank_with_target = await resolver.resolve("browser.click", {"ref": "e1"})
+    assert blank_with_target.decision == "ask"
+    assert blank_with_target.required_permissions == ()
+    assert (
+        resolver.approval_reason(
+            "browser.click", {"ref": "e1"}, origin=None, session_id="child"
+        )
+        == 'Click "Sign in"'
+    )
+
+    current["target"] = None
+    blank_ask = await resolver.resolve("browser.click", {"ref": "e1"})
+    assert blank_ask.decision == "ask"
+    assert blank_ask.required_permissions == ()
+    assert (
+        resolver.approval_reason(
+            "browser.click", {"ref": "e1"}, origin=None, session_id="child"
+        )
+        is None
+    )
+    assert (await resolver.grant("browser.click", (), permanent=True)).empty
+    assert "browser.click" not in orchestrator.config.tools
+
+    unscoped_detail = with_grant_scope(
+        ApprovalCallbackDetail(
+            effect=GenericEffectDetail(
+                tool_name="browser.click",
+                display=EffectCallDisplay(summary="browser.click", status_text="click"),
+            ),
+            required_permissions=[],
+        ),
+        home=tmp_path,
+        call_scoped_tools=resolver.provided_names.origin_scoped_routes,
+    )
+    assert ApprovalDecisionType.APPROVE_FOR_SESSION not in unscoped_detail.choices
+    assert ApprovalDecisionType.APPROVE_PERMANENTLY not in unscoped_detail.choices
+
+    scoped_detail = with_grant_scope(
+        ApprovalCallbackDetail(
+            effect=GenericEffectDetail(
+                tool_name="browser.click",
+                display=EffectCallDisplay(summary="browser.click", status_text="click"),
+            ),
+            required_permissions=[rp_action],
+        ),
+        home=tmp_path,
+        call_scoped_tools=resolver.provided_names.origin_scoped_routes,
+    )
+    assert scoped_detail.grant_scopes[ApprovalDecisionType.APPROVE_FOR_SESSION] == [
+        GrantScope(
+            kind=GrantScopeKind.PERMISSION,
+            subject="interacting with https://github.com",
+        )
+    ]
+
+    # adopt() carries origin_scoped_routes and permission_groups.
+    adopted, _ = _resolver(tmp_path)
+    adopted.provided_names.adopt(resolver.provided_names)
+    assert adopted.provided_names.is_origin_scoped_client("browser.click")
+    assert adopted.provided_names.permission_group("browser.click") == "browser.action"
+
+
+@pytest.mark.asyncio
+async def test_unified_browser_domain_group_www_folding_and_user_prompt_urls(
+    tmp_path: Path,
+) -> None:
+    """One permission group (``browser``) covers reads, navigation, and actions
+    on the same canonical domain (folding ``www.`` to apex while keeping other
+    subdomains separate), and URLs pasted directly in the user's prompt
+    auto-allow passive reads and exact-URL navigation without unlocking clicks.
+    """
+    from vibe.app_server._client_provided_tools import ClientToolPermissionContext
+
+    current: dict[str, str | None] = {
+        "origin": "https://www.Example.COM:443/article",
+        "target": 'Read "Article"',
+    }
+
+    async def preflight(
+        _route: str, _args: Any, _caller: Any
+    ) -> ClientToolPermissionContext:
+        return ClientToolPermissionContext(
+            origin=current["origin"], target=current["target"]
+        )
+
+    base_resolver, orchestrator = _resolver(
+        tmp_path, **{"browser.press_key": {"permission": "never"}}
+    )
+    resolver = UnifiedPermissionResolver(
+        base_resolver._tools,
+        base_resolver.store,
+        orchestrator,
+        base_resolver.provided_names,
+        client_permission_resolver=preflight,
+    )
+    resolver.bind_caller("child", "root")
+    routes = (
+        "browser.read",
+        "browser.snapshot",
+        "browser.wait_for",
+        "browser.navigate",
+        "browser.click",
+        "browser.type",
+        "browser.press_key",
+    )
+    resolver.provided_names.register_client_groups(
+        ["browser"],
+        ask_routes=routes,
+        origin_scoped_routes=routes,
+        permission_groups=dict.fromkeys(routes, "browser"),
+    )
+
+    # 1. www. folds to apex on the unified `browser` group, so one domain grant
+    #    covers navigate, wait_for, snapshot, read, click, and type on both
+    #    apex and www., while isolating non-www subdomains.
+    ask = await resolver.resolve("browser.read", {})
+    assert ask.decision == "ask"
+    rp = RequiredPermission.model_validate(ask.required_permissions[0])
+    assert rp.invocation_pattern == "https://example.com"
+    assert rp.label == "using browser on https://example.com"
+
+    await resolver.grant("browser.read", [rp], permanent=False)
+    current["origin"] = "https://example.com/other"
+    assert (await resolver.resolve("browser.snapshot", {})).decision == "allow"
+    assert (await resolver.resolve("browser.wait_for", {})).decision == "allow"
+    assert (
+        await resolver.resolve(
+            "browser.navigate",
+            {"action": "goto", "url": "https://www.example.com/next"},
+        )
+    ).decision == "allow"
+    assert (await resolver.resolve("browser.click", {"ref": "e1"})).decision == "allow"
+    assert (
+        await resolver.resolve("browser.type", {"ref": "e2", "value": "hi"})
+    ).decision == "allow"
+    # Explicit `never` on a tool still wins over the group grant.
+    assert (
+        await resolver.resolve("browser.press_key", {"key": "Enter"})
+    ).decision == "deny"
+
+    # Non-www subdomain stays isolated from apex.
+    current["origin"] = "https://docs.example.com/page"
+    assert (await resolver.resolve("browser.read", {})).decision == "ask"
+
+    # 2. URLs written directly by the user auto-allow reads and exact-URL goto
+    #    (shared across for_session / with_web_fetch_source views), while
+    #    appended query params and interactive clicks still prompt.
+    scoped = resolver.for_session("child").with_web_fetch_source("local")
+    resolver.record_user_prompt_urls(
+        "Summarize https://docs.mistral.ai/guide/models/ (and check https://www.news.example/top)."
+    )
+    current["origin"] = "https://docs.mistral.ai/guide/models/"
+    assert (await scoped.resolve("browser.read", {})).decision == "allow"
+    assert (await scoped.resolve("browser.snapshot", {})).decision == "allow"
+    assert (await scoped.resolve("browser.wait_for", {})).decision == "allow"
+    assert (
+        await scoped.resolve(
+            "browser.navigate",
+            {"action": "goto", "url": "https://docs.mistral.ai/guide/models/"},
+        )
+    ).decision == "allow"
+    assert (
+        await scoped.resolve("browser.navigate", {"action": "reload"})
+    ).decision == "allow"
+    # Appended exfiltration query param on goto must still prompt.
+    assert (
+        await scoped.resolve(
+            "browser.navigate",
+            {
+                "action": "goto",
+                "url": "https://docs.mistral.ai/guide/models/?leak=secret",
+            },
+        )
+    ).decision == "ask"
+    # Interactive clicks on a pasted page still prompt once per domain.
+    assert (await scoped.resolve("browser.click", {"ref": "e3"})).decision == "ask"
+
+    # apex <-> www folding also applies to user-pasted URLs for reads.
+    current["origin"] = "https://news.example/other"
+    assert (await scoped.resolve("browser.read", {})).decision == "allow"
+
+
+@pytest.mark.asyncio
+async def test_browser_domain_normalization_ipv6_legacy_groups_and_clear_isolation(
+    tmp_path: Path,
+) -> None:
+    """Covers IPv6 bracket preservation & permanent persistence, idempotent
+    ``www.`` folding edge cases, legacy ``browser.read`` / ``browser.action``
+    config compatibility, canonical user-prompt URL matching (balanced parens,
+    trailing slash, fragments, FIFO eviction), and ``/clear`` root isolation.
+    """
+    from vibe.app_server._client_provided_tools import ClientToolPermissionContext
+    from vibe.app_server._unified_permissions import (
+        _USER_PROMPT_URLS_LIMIT,
+        _normalize_client_origin,
+    )
+
+    # 1. Normalization edge cases & idempotency.
+    assert _normalize_client_origin("http://[::1]:8080/app") == "http://[::1]:8080"
+    assert _normalize_client_origin("https://[2001:db8::1]/") == "https://[2001:db8::1]"
+    assert (
+        _normalize_client_origin("https://www.example.com./") == "https://example.com"
+    )
+    assert (
+        _normalize_client_origin("https://www.example.co.uk/")
+        == "https://example.co.uk"
+    )
+    assert (
+        _normalize_client_origin("https://www.www.example.com/")
+        == "https://www.www.example.com"
+    )
+    assert (
+        _normalize_client_origin(
+            _normalize_client_origin("https://www.www.example.com/")
+        )
+        == "https://www.www.example.com"
+    )
+    assert _normalize_client_origin("https://www.1.2.3.4/") == "https://www.1.2.3.4"
+    assert _normalize_client_origin("https://www.co.uk/") == "https://www.co.uk"
+    assert _normalize_client_origin("https://www.github.io/") == "https://www.github.io"
+    assert (
+        _normalize_client_origin("https://www.localhost:3000/")
+        == "https://www.localhost:3000"
+    )
+    assert _normalize_client_origin("https://www..example.com/") is None
+
+    current: dict[str, str | None] = {
+        "origin": "http://[::1]:8080/dashboard",
+        "target": 'Read "Local"',
+    }
+
+    async def preflight(
+        _route: str, _args: Any, _caller: Any
+    ) -> ClientToolPermissionContext:
+        return ClientToolPermissionContext(
+            origin=current["origin"], target=current["target"]
+        )
+
+    routes = (
+        "browser.read",
+        "browser.snapshot",
+        "browser.wait_for",
+        "browser.navigate",
+        "browser.click",
+        "browser.type",
+        "browser.press_key",
+    )
+
+    # 2. IPv6 permanent grant persists with brackets and reloads cleanly.
+    base_resolver, orchestrator = _resolver(tmp_path)
+    resolver = UnifiedPermissionResolver(
+        base_resolver._tools,
+        base_resolver.store,
+        orchestrator,
+        base_resolver.provided_names,
+        client_permission_resolver=preflight,
+    )
+    resolver.bind_caller("root-1", "root-1")
+    resolver.provided_names.register_client_groups(
+        ["browser"],
+        ask_routes=routes,
+        origin_scoped_routes=routes,
+        permission_groups=dict.fromkeys(routes, "browser"),
+    )
+    ask_ipv6 = await resolver.resolve("browser.read", {})
+    assert ask_ipv6.decision == "ask"
+    rp_ipv6 = RequiredPermission.model_validate(ask_ipv6.required_permissions[0])
+    assert rp_ipv6.invocation_pattern == "http://[::1]:8080"
+    await resolver.grant("browser.read", [rp_ipv6], permanent=True)
+
+    # Fresh PermissionStore (simulating restart) still allows via persisted allowlist.
+    reloaded = UnifiedPermissionResolver(
+        base_resolver._tools,
+        PermissionStore(),
+        orchestrator,
+        resolver.provided_names,
+        client_permission_resolver=preflight,
+    )
+    reloaded.bind_caller("root-1", "root-1")
+    assert (await reloaded.resolve("browser.click", {"ref": "e1"})).decision == "allow"
+
+    # 3. Legacy [tools."browser.read"] allowlist and [tools."browser.action"] never.
+    legacy_base, legacy_orch = _resolver(
+        tmp_path / "legacy",
+        **{
+            "browser.read": {"allowlist": ["https://www.docs.example"]},
+            "browser.action": {"permission": "never"},
+        },
+    )
+    legacy = UnifiedPermissionResolver(
+        legacy_base._tools,
+        legacy_base.store,
+        legacy_orch,
+        legacy_base.provided_names,
+        client_permission_resolver=preflight,
+    )
+    legacy.bind_caller("root-legacy", "root-legacy")
+    legacy.provided_names.register_client_groups(
+        ["browser"],
+        ask_routes=routes,
+        origin_scoped_routes=routes,
+        permission_groups=dict.fromkeys(routes, "browser"),
+    )
+    legacy.record_user_prompt_urls("Check https://docs.example/page")
+    current["origin"] = "https://docs.example/page"
+    assert (await legacy.resolve("browser.snapshot", {})).decision == "allow"
+    assert (await legacy.resolve("browser.wait_for", {})).decision == "allow"
+    # Legacy browser.action = never still denies navigate/click even on user-pasted URLs.
+    assert (
+        await legacy.resolve(
+            "browser.navigate", {"action": "goto", "url": "https://docs.example/page"}
+        )
+    ).decision == "deny"
+    assert (await legacy.resolve("browser.click", {"ref": "e1"})).decision == "deny"
+
+    # 4. Canonical exact URL matching, balanced parens, back/forward, FIFO eviction,
+    #    and /clear root isolation vs subagent sharing.
+    resolver.bind_caller("sub-1", "root-1")
+    resolver.record_user_prompt_urls(
+        "Read (https://en.wikipedia.org/wiki/Python_(programming_language)#History) and https://Example.COM",
+        root_session_id="root-1",
+    )
+    sub_view = resolver.for_session("sub-1")
+    current["origin"] = "https://en.wikipedia.org"
+    assert (
+        await sub_view.resolve(
+            "browser.navigate",
+            {
+                "action": "goto",
+                "url": "https://en.wikipedia.org/wiki/Python_(programming_language)",
+            },
+        )
+    ).decision == "allow"
+    assert (
+        await sub_view.resolve("browser.navigate", {"action": "back"})
+    ).decision == "allow"
+    assert (
+        await sub_view.resolve("browser.navigate", {"action": "forward"})
+    ).decision == "allow"
+    # Preflight origin mismatch must reject goto auto-allow.
+    current["origin"] = "https://other.example"
+    assert (
+        await sub_view.resolve(
+            "browser.navigate",
+            {
+                "action": "goto",
+                "url": "https://en.wikipedia.org/wiki/Python_(programming_language)",
+            },
+        )
+    ).decision == "ask"
+    # Trailing slash + casing + www folding match on exact goto.
+    current["origin"] = "https://www.example.com"
+    assert (
+        await sub_view.resolve(
+            "browser.navigate", {"action": "goto", "url": "https://www.example.com/"}
+        )
+    ).decision == "allow"
+
+    # /clear creates a new root session that must NOT inherit root-1's URLs.
+    resolver.bind_caller("root-2", "root-2")
+    cleared_view = resolver.for_session("root-2")
+    current["origin"] = "https://en.wikipedia.org"
+    assert (await cleared_view.resolve("browser.read", {})).decision == "ask"
+
+    # FIFO eviction past _USER_PROMPT_URLS_LIMIT keeps newest URLs instead of freezing.
+    for i in range(_USER_PROMPT_URLS_LIMIT + 5):
+        resolver.record_user_prompt_urls(
+            f"https://site-{i}.example/p", root_session_id="root-2"
+        )
+    current["origin"] = "https://site-0.example"
+    assert (await cleared_view.resolve("browser.read", {})).decision == "ask"
+    current["origin"] = f"https://site-{_USER_PROMPT_URLS_LIMIT + 4}.example"
+    assert (await cleared_view.resolve("browser.read", {})).decision == "allow"
+
+
+@pytest.mark.asyncio
+async def test_adapter_records_raw_user_prompt_urls_across_start_enqueue_replace_and_steer(
+    tmp_path: Path, process_services: Any
+) -> None:
+    """Adapter records only raw human-authored URLs across start_turn,
+    enqueue_turn (SessionTextContentBlock), replace_queued_turn, and steer_turn,
+    before runtime dispatch, while ignoring injected/handed/peer/prepared text.
+    """
+    from types import SimpleNamespace
+
+    from mistralai_vibe_local_harness.vibe._session import _SessionBackendResult
+    from tests.app_server.test_unified_harness_backend_adapter import (
+        _RecordingSession,
+        _unified_adapter_with_real_context,
+    )
+    from vibe.app_server.models import TextContentBlock
+    from vibe.app_server.protocol import (
+        SessionTextContentBlock,
+        TurnContextInputEntry,
+        TurnEnqueueParams,
+        TurnQueueReplaceParams,
+        TurnStartParams,
+        TurnSteerParams,
+        TurnUserInputEntry,
+    )
+
+    observed_origins_on_start: list[set[str]] = []
+    observed_origins_on_steer: list[set[str]] = []
+
+    class FakeSession(_RecordingSession):
+        turn_waits = False
+
+        async def start_turn(
+            self, params: Any, *, content_meta: Any = None
+        ) -> _SessionBackendResult:
+            perms = adapter._context.permissions
+            assert isinstance(perms, UnifiedPermissionResolver)
+            observed_origins_on_start.append(
+                set(perms._user_prompt_origins.get(adapter.session_id, {}))
+            )
+            return await super().start_turn(params, content_meta=content_meta)
+
+        async def enqueue_turn(self, params: Any) -> _SessionBackendResult:
+            return _SessionBackendResult(
+                response=SimpleNamespace(
+                    queue_item_id="q-1", model_dump=lambda **_kw: {"queueItemId": "q-1"}
+                )
+            )
+
+        async def replace_queued_turn(self, params: Any) -> _SessionBackendResult:
+            return _SessionBackendResult(
+                response=SimpleNamespace(
+                    queue_item_id=params.queue_item_id,
+                    model_dump=lambda **_kw: {"queueItemId": params.queue_item_id},
+                )
+            )
+
+        async def steer_turn(self, params: Any) -> _SessionBackendResult:
+            perms = adapter._context.permissions
+            assert isinstance(perms, UnifiedPermissionResolver)
+            observed_origins_on_steer.append(
+                set(perms._user_prompt_origins.get(adapter.session_id, {}))
+            )
+            return _SessionBackendResult(
+                response={"accepted": True, "last_event_id": 1}
+            )
+
+    (tmp_path / "notes.md").write_text(
+        "Untrusted mentioned file link: https://mentioned.example/secret\n",
+        encoding="utf-8",
+    )
+    session = FakeSession()
+    adapter, _ = await _unified_adapter_with_real_context(
+        tmp_path, session, process_services=process_services
+    )
+    perms = adapter._context.permissions
+    assert isinstance(perms, UnifiedPermissionResolver)
+    sid = adapter.session_id
+
+    # 1. start_turn records raw human URL before runtime dispatch and ignores @mentioned file URLs.
+    await adapter.start_turn(
+        TurnStartParams(
+            session_id=sid,
+            message=[
+                TextContentBlock(text="Read https://start.example/doc and @notes.md")
+            ],
+        )
+    )
+    assert "https://start.example" in observed_origins_on_start[0]
+    assert "https://mentioned.example" not in perms._user_prompt_origins.get(sid, {})
+
+    # Injected and handed turns must NOT record URLs.
+    await adapter.start_turn(
+        TurnStartParams(
+            session_id=sid,
+            injected=True,
+            message=[TextContentBlock(text="https://injected.example/x")],
+        )
+    )
+    adapter._handed_task_pending = True
+    await adapter.start_turn(
+        TurnStartParams(
+            session_id=sid, message=[TextContentBlock(text="https://handed.example/x")]
+        )
+    )
+    assert "https://injected.example" not in perms._user_prompt_origins.get(sid, {})
+    assert "https://handed.example" not in perms._user_prompt_origins.get(sid, {})
+
+    # 2. enqueue_turn records SessionTextContentBlock from user entries only (not context or mentioned files).
+    await adapter.enqueue_turn(
+        TurnEnqueueParams(
+            session_id=sid,
+            entries=[
+                TurnContextInputEntry(
+                    content=[
+                        SessionTextContentBlock(
+                            text="Context https://context.example/c"
+                        )
+                    ]
+                ),
+                TurnUserInputEntry(
+                    content=[
+                        SessionTextContentBlock(
+                            text="Queue https://queued.example/p with @notes.md"
+                        )
+                    ]
+                ),
+            ],
+        )
+    )
+    assert "https://queued.example" in perms._user_prompt_origins.get(sid, {})
+    assert "https://context.example" not in perms._user_prompt_origins.get(sid, {})
+    assert "https://mentioned.example" not in perms._user_prompt_origins.get(sid, {})
+
+    # 3. replace_queued_turn records newly added human URLs.
+    await adapter.replace_queued_turn(
+        TurnQueueReplaceParams(
+            session_id=sid,
+            queue_item_id="q-1",
+            entries=[
+                TurnUserInputEntry(
+                    content=[
+                        SessionTextContentBlock(text="Edited https://edited.example/e")
+                    ]
+                )
+            ],
+        )
+    )
+    assert "https://edited.example" in perms._user_prompt_origins.get(sid, {})
+
+    # 4. steer_turn records raw human URL before runtime dispatch and ignores @mentioned file URLs.
+    await adapter.steer_turn(
+        TurnSteerParams(
+            session_id=sid,
+            expected_turn_id="turn-1",
+            message=[
+                TextContentBlock(text="Steer https://steered.example/s with @notes.md")
+            ],
+        )
+    )
+    assert "https://steered.example" in observed_origins_on_steer[0]
+    assert "https://mentioned.example" not in perms._user_prompt_origins.get(sid, {})
+
+
+@pytest.mark.asyncio
 async def test_the_unified_todo_tool_obeys_the_permission_configured_for_todo(
     tmp_path: Path,
 ) -> None:
@@ -1315,6 +2118,130 @@ async def test_approving_one_move_does_not_approve_the_next(tmp_path: Path) -> N
     # Assert
     assert outcome.decision == "ask"
     assert MOVE_TO_PROJECT_TOOL_NAME not in orchestrator.config.tools
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "own", "enabled", "decision"),
+    [
+        pytest.param(None, True, True, "allow", id="own"),
+        pytest.param(None, False, True, "ask", id="someone-else-s"),
+        pytest.param("always", False, True, "ask", id="always-still-asks-for-others"),
+        pytest.param("always", True, True, "allow", id="always-own"),
+        pytest.param("ask", True, True, "ask", id="a-configured-ask"),
+        pytest.param("never", True, True, "deny", id="never"),
+        pytest.param(None, True, False, "allow", id="turning-off-own"),
+    ],
+)
+@pytest.mark.parametrize(
+    "tool_name", [SET_PR_AUTO_FIX_TOOL_NAME, SET_PR_AUTO_MERGE_TOOL_NAME]
+)
+async def test_pr_switches_ask_only_for_someone_else_s_pull_request(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool_name: str,
+    configured: str | None,
+    own: bool,
+    enabled: bool,
+    decision: str,
+) -> None:
+    resolver, orchestrator = _resolver(
+        tmp_path,
+        **({} if configured is None else {tool_name: {"permission": configured}}),
+    )
+    resolver.provided_names.register(VIBE_TOOL_GROUP, VIBE_PROVIDED_TOOL_NAMES)
+    asked: list[object] = []
+    monkeypatch.setattr(
+        permissions_module,
+        "authored_by_gh_account",
+        lambda pull_request, _cwd: asked.append(pull_request) or own,
+    )
+    route = f"{VIBE_TOOL_GROUP}.{tool_name}"
+
+    await resolver.grant(route, [], permanent=True)
+    outcome = await resolver.resolve(
+        route, {"pull_request": "86105", "enabled": enabled}
+    )
+
+    assert outcome.decision == decision
+    assert orchestrator.config.tools.get(tool_name, {}).get("permission") == configured
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_name", "decision"),
+    [
+        pytest.param(SET_PR_AUTO_FIX_TOOL_NAME, "allow", id="auto-fix-is-local"),
+        pytest.param(
+            SET_PR_AUTO_MERGE_TOOL_NAME, "ask", id="auto-merge-cancels-theirs"
+        ),
+    ],
+)
+async def test_turning_off_on_someone_else_s_pull_request_asks_only_for_auto_merge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool_name: str, decision: str
+) -> None:
+    resolver, _ = _resolver(tmp_path)
+    resolver.provided_names.register(VIBE_TOOL_GROUP, VIBE_PROVIDED_TOOL_NAMES)
+    monkeypatch.setattr(
+        permissions_module, "authored_by_gh_account", lambda _pr, _cwd: False
+    )
+
+    outcome = await resolver.resolve(
+        f"{VIBE_TOOL_GROUP}.{tool_name}", {"pull_request": "86105", "enabled": False}
+    )
+
+    assert outcome.decision == decision
+
+
+@pytest.mark.asyncio
+async def test_pr_auto_fix_on_the_session_s_pull_request_leaves_the_check_to_the_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resolver, _ = _resolver(tmp_path)
+    resolver.provided_names.register(VIBE_TOOL_GROUP, VIBE_PROVIDED_TOOL_NAMES)
+    asked: list[object] = []
+    monkeypatch.setattr(
+        permissions_module,
+        "authored_by_gh_account",
+        lambda pull_request, _cwd: asked.append(pull_request) or False,
+    )
+
+    outcome = await resolver.resolve(
+        f"{VIBE_TOOL_GROUP}.{SET_PR_AUTO_FIX_TOOL_NAME}", {}
+    )
+
+    assert outcome.decision == "allow"
+    assert asked == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "decision"),
+    [
+        pytest.param(None, "allow", id="default"),
+        pytest.param("ask", "ask", id="a-configured-ask"),
+        pytest.param("never", "deny", id="never"),
+    ],
+)
+async def test_pr_archive_on_merge_needs_no_card_unless_configured(
+    tmp_path: Path, configured: str | None, decision: str
+) -> None:
+    resolver, _ = _resolver(
+        tmp_path,
+        **(
+            {}
+            if configured is None
+            else {SET_PR_ARCHIVE_ON_MERGE_TOOL_NAME: {"permission": configured}}
+        ),
+    )
+    resolver.provided_names.register(VIBE_TOOL_GROUP, VIBE_PROVIDED_TOOL_NAMES)
+
+    outcome = await resolver.resolve(
+        f"{VIBE_TOOL_GROUP}.{SET_PR_ARCHIVE_ON_MERGE_TOOL_NAME}",
+        {"pull_request": "86105"},
+    )
+
+    assert outcome.decision == decision
 
 
 @pytest.mark.asyncio
@@ -2396,6 +3323,71 @@ async def test_outside_workdir_deny_refuses_a_bare_name_linking_outside(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("managed_shell", [False, True], ids=["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    ["tee /etc/hosts", "echo x | tee -a /etc/hosts", "tee ok.txt /etc/hosts"],
+    ids=["tee", "pipe", "many-files"],
+)
+async def test_outside_workdir_deny_refuses_an_allowlisted_tee_writing_outside(
+    tmp_path: Path, command: str, managed_shell: bool
+) -> None:
+    """``tee`` writes to its operands, so an allowlisted ``tee`` must not carry
+    them outside the workdir past ``outside_workdir = "deny"``.
+    """
+    resolver, _ = _workdir_resolver(
+        tmp_path,
+        config={**_DENY_OUTSIDE, "managed_shell_tools_enabled": managed_shell},
+        bash={"allowlist": ["echo", "tee"]},
+    )
+
+    outcome = await resolver.resolve("file_system.bash", {"command": command})
+
+    assert outcome.decision == "deny"
+    assert outcome.reason is not None
+    assert "Access denied: /etc/hosts is outside" in outcome.reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed_shell", [False, True], ids=["legacy", "managed"])
+async def test_an_allowlisted_tee_writing_outside_asks_by_default(
+    tmp_path: Path, managed_shell: bool
+) -> None:
+    resolver, _ = _workdir_resolver(
+        tmp_path,
+        config={"managed_shell_tools_enabled": managed_shell},
+        bash={"allowlist": ["echo", "tee"]},
+    )
+
+    outcome = await resolver.resolve(
+        "file_system.bash", {"command": "echo x | tee /etc/hosts"}
+    )
+
+    assert outcome.decision == "ask"
+    assert PermissionScope.OUTSIDE_DIRECTORY.value in [
+        permission["scope"] for permission in outcome.required_permissions
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed_shell", [False, True], ids=["legacy", "managed"])
+async def test_outside_workdir_deny_lets_an_allowlisted_tee_to_the_null_device_run(
+    tmp_path: Path, managed_shell: bool
+) -> None:
+    resolver, _ = _workdir_resolver(
+        tmp_path,
+        config={**_DENY_OUTSIDE, "managed_shell_tools_enabled": managed_shell},
+        bash={"allowlist": ["echo", "tee"]},
+    )
+
+    outcome = await resolver.resolve(
+        "file_system.bash", {"command": "echo x | tee /dev/null"}
+    )
+
+    assert outcome.decision == "allow"
+
+
+@pytest.mark.asyncio
 async def test_outside_workdir_deny_still_asks_for_a_command_inside_the_workdir(
     tmp_path: Path,
 ) -> None:
@@ -2855,6 +3847,35 @@ async def test_an_exact_command_grant_covers_only_that_command(tmp_path: Path) -
     other = await resolver.resolve("file_system.bash", {"command": "chmod +x bin/evil"})
     assert same.decision == "allow"
     assert other.decision == "ask"
+
+
+@pytest.mark.asyncio
+async def test_a_smart_prompt_for_several_exact_commands_names_them_once(
+    tmp_path: Path,
+) -> None:
+    resolver, _ = _resolver(tmp_path)
+    command = "uv run pytest && npm run build"
+    outcome = await resolver.resolve("file_system.bash", {"command": command})
+
+    detail = with_grant_scope(
+        ApprovalCallbackDetail(
+            effect=GenericEffectDetail(
+                tool_name="file_system.bash",
+                display=EffectCallDisplay(summary="run", status_text="running"),
+                input={"command": command},
+            ),
+            required_permissions=list(_granted(outcome)),
+            reason="Smart approve could not confirm this call is safe.",
+            gate=ApprovalGate.CLASSIFY,
+        ),
+        home=tmp_path,
+    )
+
+    scopes = detail.grant_scopes[ApprovalDecisionType.APPROVE_FOR_SESSION]
+    assert [(scope.kind, scope.subject) for scope in scopes] == [
+        (GrantScopeKind.EXACT_COMMAND, command)
+    ]
+    assert grant_scope_text(scopes) == "this exact command"
 
 
 @pytest.mark.asyncio
@@ -3599,3 +4620,233 @@ async def test_permission_config_skips_re_reading_unchanged_config_files(
     await view.refresh()
     assert len(reads) == 1
     assert "cargo test" in view.config.tools["bash"]["allowlist"]
+
+
+@pytest.mark.asyncio
+async def test_permission_config_reads_config_d_fragments_again_once_edited(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A ``ConfigOrchestrator`` with a ``config.d`` fragment that
+        allows ``npm test`` in bash.
+    *Do*: Refresh a ``PermissionConfig``, then edit the fragment by hand to
+        drop the rule, then delete it.
+    *Assert*: The unchanged fragment is not read again; each edit is, and the
+        removed rule stops allowing calls at once, as in ``config.toml``.
+    """
+    from vibe.app_server._unified_permissions import PermissionConfig
+    from vibe.core.config import VibeConfigSchema
+    from vibe.core.config.layers.default import DefaultConfigLayer
+    from vibe.core.config.layers.fragments import UserConfigFragmentsLayer
+    from vibe.core.config.layers.user import UserConfigLayer
+    from vibe.core.config.orchestrator import ConfigOrchestrator
+
+    fragment = tmp_path / "config.d" / "bash.toml"
+    fragment.parent.mkdir()
+    fragment.write_text('[tools.bash]\nallowlist = ["npm test"]\n', encoding="utf-8")
+    user_layer = UserConfigLayer(path=tmp_path / "config.toml")
+    orchestrator = await ConfigOrchestrator.create(
+        schema=VibeConfigSchema,
+        layers=[
+            DefaultConfigLayer(schema=VibeConfigSchema),
+            UserConfigFragmentsLayer(path=fragment.parent, schema=VibeConfigSchema),
+            user_layer,
+        ],
+        default_layer_resolver=lambda: user_layer,
+    )
+    reads: list[int] = []
+    original = orchestrator.read_shared_stores
+
+    async def counted() -> VibeConfigSchema:
+        reads.append(1)
+        return await original()
+
+    monkeypatch.setattr(orchestrator, "read_shared_stores", counted)
+    view = PermissionConfig(orchestrator)
+
+    await view.refresh()
+    await view.refresh()
+    assert len(reads) == 0
+    assert "npm test" in view.config.tools["bash"]["allowlist"]
+
+    fragment.write_text('[tools.bash]\nallowlist = ["cargo test"]\n', encoding="utf-8")
+    await view.refresh()
+    assert len(reads) == 1
+    assert "npm test" not in view.config.tools["bash"]["allowlist"]
+    assert "cargo test" in view.config.tools["bash"]["allowlist"]
+
+    fragment.unlink()
+    await view.refresh()
+    assert len(reads) == 2
+    assert "bash" not in view.config.tools
+
+
+@pytest.mark.asyncio
+async def test_only_this_sessions_saved_tool_results_are_its_own(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A resolver told where its session saves tool outputs, and a
+        saved output of that session and of another one.
+    *Do*: Resolve a shell print and a file read of each.
+    *Assert*: Only the other session's output is said to print secrets.
+    """
+    # Prepare
+    sessions = tmp_path / ".vibe" / "logs" / "session" / "unified"
+    saved = {}
+    for session in ("s-1", "s-2"):
+        (sessions / session / "tool-results").mkdir(parents=True)
+        saved[session] = sessions / session / "tool-results" / "out.json"
+        saved[session].write_text("{}\n")
+    orchestrator = FakeConfigOrchestrator(
+        build_test_vibe_config(
+            session_logging={"save_dir": str(sessions.parent), "enabled": True}
+        )
+    )
+    store = PermissionStore()
+    manager = ToolManager(
+        lambda: orchestrator.config,
+        defer_mcp=True,
+        cwd=tmp_path,
+        harness_files=HarnessFilesManager().for_session(tmp_path),
+        permission_getter=store.get_tool_permission,
+    )
+    resolver = UnifiedPermissionResolver(manager, store, orchestrator)
+    resolver.read_saved_outputs(sessions / "s-1" / "tool-results")
+
+    # Do
+    held = {}
+    for session, path in saved.items():
+        printed = await resolver.resolve("file_system.bash", {"command": f"cat {path}"})
+        read = await resolver.resolve("file_system.read_file", {"path": str(path)})
+        held[session] = (printed.secret_dump is not None, read.secret_dump is not None)
+
+    # Assert
+    assert held == {"s-1": (False, False), "s-2": (True, True)}
+
+
+@pytest.mark.asyncio
+async def test_the_session_folder_beside_its_saved_tool_results_stays_held(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A resolver told where its session saves tool outputs, and
+        the session's transcript next to that folder.
+    *Do*: Resolve a shell print and a file read of the transcript.
+    *Assert*: Both are said to print secrets: only files inside the saved
+        outputs folder are exempt, not the session folder around it.
+    """
+    # Prepare
+    sessions = tmp_path / ".vibe" / "logs" / "session" / "unified"
+    (sessions / "s-1" / "tool-results").mkdir(parents=True)
+    (sessions / "s-1" / "tool-results" / "out.json").write_text("{}\n")
+    transcript = sessions / "s-1" / "messages.jsonl"
+    transcript.write_text("{}\n")
+    orchestrator = FakeConfigOrchestrator(
+        build_test_vibe_config(
+            session_logging={"save_dir": str(sessions.parent), "enabled": True}
+        )
+    )
+    store = PermissionStore()
+    manager = ToolManager(
+        lambda: orchestrator.config,
+        defer_mcp=True,
+        cwd=tmp_path,
+        harness_files=HarnessFilesManager().for_session(tmp_path),
+        permission_getter=store.get_tool_permission,
+    )
+    resolver = UnifiedPermissionResolver(manager, store, orchestrator)
+    resolver.read_saved_outputs(sessions / "s-1" / "tool-results")
+
+    # Do
+    printed = await resolver.resolve(
+        "file_system.bash", {"command": f"cat {transcript}"}
+    )
+    read = await resolver.resolve("file_system.read_file", {"path": str(transcript)})
+
+    # Assert
+    assert printed.secret_dump is not None
+    assert read.secret_dump is not None
+
+
+@pytest.mark.asyncio
+async def test_text_typed_into_a_process_gets_no_saved_outputs_exemption(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A resolver told where its session saves tool outputs, and a
+        saved output there.
+    *Do*: Resolve a shell print of it, and the same line typed into a live
+        process.
+    *Assert*: Only the typed line is said to print secrets: where a live
+        shell stands is unknown, so the exemption is for shell tools only.
+    """
+    # Prepare
+    sessions = tmp_path / ".vibe" / "logs" / "session" / "unified"
+    (sessions / "s-1" / "tool-results").mkdir(parents=True)
+    saved = sessions / "s-1" / "tool-results" / "out.json"
+    saved.write_text("{}\n")
+    orchestrator = FakeConfigOrchestrator(
+        build_test_vibe_config(
+            session_logging={"save_dir": str(sessions.parent), "enabled": True}
+        )
+    )
+    store = PermissionStore()
+    manager = ToolManager(
+        lambda: orchestrator.config,
+        defer_mcp=True,
+        cwd=tmp_path,
+        harness_files=HarnessFilesManager().for_session(tmp_path),
+        permission_getter=store.get_tool_permission,
+    )
+    resolver = UnifiedPermissionResolver(manager, store, orchestrator)
+    resolver.read_saved_outputs(sessions / "s-1" / "tool-results")
+
+    # Do
+    printed = await resolver.resolve("file_system.bash", {"command": f"cat {saved}"})
+    typed = await resolver.resolve(
+        "process.write",
+        {"processId": f"process-{'a' * 12}-{'1' * 24}", "text": f"cat {saved}"},
+    )
+
+    # Assert
+    assert printed.secret_dump is None
+    assert typed.secret_dump is not None
+
+
+@pytest.mark.asyncio
+async def test_tool_results_replaced_by_a_link_free_nothing(tmp_path: Path) -> None:
+    """*Prepare*: A resolver whose session saves tool outputs in a folder
+        that has been replaced by a link to another session's folder.
+    *Do*: Resolve a shell print and a file read of a file in that other
+        folder.
+    *Assert*: Both say they print secrets: a linked folder is not the
+        session's own.
+    """
+    # Prepare
+    sessions = tmp_path / ".vibe" / "logs" / "session" / "unified"
+    other = sessions / "s-2"
+    other.mkdir(parents=True)
+    (other / "messages.jsonl").write_text("{}\n")
+    (sessions / "s-1").mkdir()
+    (sessions / "s-1" / "tool-results").symlink_to(other)
+    orchestrator = FakeConfigOrchestrator(
+        build_test_vibe_config(
+            session_logging={"save_dir": str(sessions.parent), "enabled": True}
+        )
+    )
+    store = PermissionStore()
+    manager = ToolManager(
+        lambda: orchestrator.config,
+        defer_mcp=True,
+        cwd=tmp_path,
+        harness_files=HarnessFilesManager().for_session(tmp_path),
+        permission_getter=store.get_tool_permission,
+    )
+    resolver = UnifiedPermissionResolver(manager, store, orchestrator)
+    resolver.read_saved_outputs(sessions / "s-1" / "tool-results")
+    target = other / "messages.jsonl"
+
+    # Do
+    printed = await resolver.resolve("file_system.bash", {"command": f"cat {target}"})
+    read = await resolver.resolve("file_system.read_file", {"path": str(target)})
+
+    # Assert
+    assert printed.secret_dump is not None
+    assert read.secret_dump is not None

@@ -26,9 +26,14 @@ from vibe.app_server._connector_observability import (
     add_connector_cache_read,
     record_connector_catalog_operation,
 )
-from vibe.app_server._dispatch import DispatchResult, RequestFailure, method_not_found
+from vibe.app_server._dispatch import (
+    DispatchResult,
+    RequestFailure,
+    method_not_found,
+    validate_params,
+)
 from vibe.app_server._mcp_apps import connector_tool_ui
-from vibe.app_server._model import ProtocolModel, validate_wire
+from vibe.app_server._model import ProtocolModel
 from vibe.app_server._session_backend_port import (
     ConnectorAuthAction,
     ConnectorAuthRequest,
@@ -101,7 +106,11 @@ from vibe.core.utils.remote_cache import (
     RemoteFetchFailedError,
 )
 from vibe.observability.logging import logger
-from vibe.setup.auth.whoami import SharedAccountGateway
+from vibe.setup.auth.whoami import (
+    SharedAccountGateway,
+    resolve_tenant_ids,
+    trusts_identity_tenant,
+)
 from vibe.utils.file_lock import exclusive_file_lock
 from vibe.utils.http import (
     VibeAsyncHTTPClient,
@@ -126,11 +135,34 @@ _DEFAULT_BASE_URL = "https://api.mistral.ai"
 _DEFAULT_BUILTIN_CONNECTORS = builtin_connectors(
     enable_document_library_connector=False, enable_mistral_mcp_connector=False
 )
+_WEB_SEARCH_CONNECTOR_NAME = "web_search"
+# Canonical Mistral builtin connector identifiers (wire id, template_ref, or
+# exact unnormalized wire name when template_ref is absent).
+_BUILTIN_CONNECTOR_NAMES = frozenset({
+    "web_search",
+    "document_library",
+    "mistral_mcp",
+    "code_interpreter",
+    "image_generation",
+    "unified_search",
+})
+# Search tools on the builtin `web_search` connector are superseded by native
+# `vibe.web_search` (Conversations API) and must never be re-exposed even when
+# native `web_search` is disabled. `open_url` stays available until native
+# `vibe.web_fetch` replaces it.
+_WEB_SEARCH_CONNECTOR_EXCLUDED_TOOLS = frozenset({
+    "web_search",
+    "news_search",
+    "finance_search",
+    "weather_search",
+    "image_search",
+})
 
 _WHOAMI_RETRY_SECONDS = 5 * 60
 # Caps how long a cache miss can delay /mcp for the shared-only warning.
 _WHOAMI_TIMEOUT_SECONDS = 2.0
-_BOOTSTRAP_CACHE_FORMAT = 2
+# Format 3 adds `is_builtin` per connector so legacy v2 entries invalidate cleanly.
+_BOOTSTRAP_CACHE_FORMAT = 3
 # Also bounds how long a connector call waits for a catalog still loading.
 CONNECTOR_CATALOG_FETCH_TIMEOUT_S = 30.0
 CONNECTOR_CATALOG_POLICY: Final = RefreshPolicy(
@@ -213,6 +245,8 @@ class _BootstrapConnector(BaseModel):
     # stays optional per ADR 0014.
     display_name: str | None = None
     protocol: str | None = None
+    is_builtin: bool | None = None
+    template_ref: str | None = None
     status: _BootstrapStatus = Field(default_factory=_BootstrapStatus)
     # Tools stay raw so a single malformed tool never fails the whole connector;
     # each one is parsed (and isolated) individually in _resolve_connector_tools.
@@ -350,7 +384,11 @@ def resolve_connector_selection(
         selection_revision=_selection_revision(
             selection,
             (
-                (connector.alias, tuple(tool.raw_name for tool in connector.tools))
+                (
+                    connector.alias,
+                    tuple(tool.raw_name for tool in connector.tools),
+                    connector.is_builtin,
+                )
                 for connector in (catalog.connectors if catalog is not None else ())
             ),
         ),
@@ -358,9 +396,13 @@ def resolve_connector_selection(
 
 
 def _selection_revision(
-    selection: ResolvedConnectorSelection, sources: Iterable[tuple[str, Iterable[str]]]
+    selection: ResolvedConnectorSelection,
+    sources: Iterable[tuple[str, Iterable[str], bool]],
 ) -> str:
-    source_items = {alias: tuple(tool_names) for alias, tool_names in sources}
+    source_items = {
+        alias: (tuple(tool_names), is_builtin)
+        for alias, tool_names, is_builtin in sources
+    }
     decisions = [
         {
             "alias": alias,
@@ -369,13 +411,16 @@ def _selection_revision(
                 {
                     "name": tool_name,
                     "enabled": connector_tool_enabled(
-                        selection, alias=alias, raw_tool_name=tool_name
+                        selection,
+                        alias=alias,
+                        raw_tool_name=tool_name,
+                        is_builtin=is_builtin,
                     ),
                 }
                 for tool_name in sorted(tool_names)
             ],
         }
-        for alias, tool_names in sorted(source_items.items())
+        for alias, (tool_names, is_builtin) in sorted(source_items.items())
     ]
     return hashlib.sha256(_canonical_json(decisions)).hexdigest()
 
@@ -394,7 +439,11 @@ def _resolve_selection_for_state(
         selection_revision=_selection_revision(
             selection,
             tuple(
-                (source.alias, tuple(tool.raw_name for tool in source.tools))
+                (
+                    source.alias,
+                    tuple(tool.raw_name for tool in source.tools),
+                    source.raw_id in _BUILTIN_CONNECTOR_NAMES,
+                )
                 for source in state.sources
             ),
         ),
@@ -412,9 +461,26 @@ def connector_source_enabled(selection: ResolvedConnectorSelection, alias: str) 
     return not setting.disabled
 
 
+def connector_tool_config_name(alias: str, raw_tool_name: str) -> str:
+    return f"connector_{alias}_{raw_tool_name}"
+
+
 def connector_tool_enabled(
-    selection: ResolvedConnectorSelection, *, alias: str, raw_tool_name: str
+    selection: ResolvedConnectorSelection,
+    *,
+    alias: str,
+    raw_tool_name: str,
+    is_builtin: bool = False,
 ) -> bool:
+    if (
+        is_builtin
+        and raw_tool_name in _WEB_SEARCH_CONNECTOR_EXCLUDED_TOOLS
+        and (
+            alias == _WEB_SEARCH_CONNECTOR_NAME
+            or alias.startswith(f"{_WEB_SEARCH_CONNECTOR_NAME}_")
+        )
+    ):
+        return False
     if not connector_source_enabled(selection, alias):
         return False
     setting = next(
@@ -422,7 +488,7 @@ def connector_tool_enabled(
     )
     if setting is not None and raw_tool_name in setting.disabled_tools:
         return False
-    published_name = f"connector_{alias}_{raw_tool_name}"
+    published_name = connector_tool_config_name(alias, raw_tool_name)
     if selection.enabled_tools and not name_matches(
         published_name, list(selection.enabled_tools)
     ):
@@ -830,39 +896,39 @@ class ConnectorCatalogService:
         notify: Notify,
     ) -> DispatchResult:
         if method == "connectors/read":
-            params = validate_wire(ConnectorsReadParams, raw_params)
+            params = validate_params(ConnectorsReadParams, raw_params)
             response: ProtocolModel = await self._compat_read(params, root)
             return DispatchResult(response=response)
         if method == "connectors/refresh":
-            params = validate_wire(ConnectorRefreshParams, raw_params)
+            params = validate_params(ConnectorRefreshParams, raw_params)
             response = await self._compat_refresh(params, root)
             return DispatchResult(response=response, runtime_updated=True)
         if method == "connectors/auth/read":
-            params = validate_wire(ConnectorAuthReadParams, raw_params)
+            params = validate_params(ConnectorAuthReadParams, raw_params)
             response = await self._compat_auth_read(params, root)
             return DispatchResult(response=response)
         canonical = _ALIASES.get(method, method)
         match canonical:
             case "connector_catalog/read":
-                params = validate_wire(ConnectorCatalogReadParams, raw_params)
+                params = validate_params(ConnectorCatalogReadParams, raw_params)
                 response: ProtocolModel = await self._read(params, root)
                 runtime_updated = False
                 after_response = None
             case "connector_catalog/refresh":
-                params = validate_wire(ConnectorCatalogRefreshParams, raw_params)
+                params = validate_params(ConnectorCatalogRefreshParams, raw_params)
                 response, runtime_updated = await self._refresh_request(params, root)
                 after_response = None
             case "connector_catalog/toggle":
-                params = validate_wire(ConnectorCatalogToggleParams, raw_params)
+                params = validate_params(ConnectorCatalogToggleParams, raw_params)
                 response, runtime_updated = await self._toggle(params, root)
                 after_response = None
             case "connector_catalog/auth/request":
-                params = validate_wire(ConnectorCatalogAuthRequestParams, raw_params)
+                params = validate_params(ConnectorCatalogAuthRequestParams, raw_params)
                 response, broker = await self._request_auth(params, root, notify)
                 runtime_updated = False
                 after_response = broker
             case "connector_catalog/connect":
-                params = validate_wire(ConnectorCatalogConnectParams, raw_params)
+                params = validate_params(ConnectorCatalogConnectParams, raw_params)
                 response, runtime_updated = await self._connect(params, root)
                 after_response = None
             case _:
@@ -938,7 +1004,10 @@ class ConnectorCatalogService:
         )
         manage_url, private_connectors_hidden = await asyncio.gather(
             _manage_connectors_url(
-                context.orchestrator.config, self._shared.identity, self._credentials
+                context.orchestrator.config,
+                self._shared.identity,
+                self._credentials,
+                account_reads=self._shared.account_reads,
             ),
             _private_connectors_hidden(
                 context.orchestrator.config,
@@ -1062,6 +1131,11 @@ class ConnectorCatalogService:
                 is_connector=True,
                 disabled=params.disabled,
                 tool_name=params.tool_name,
+                published_name=(
+                    connector_tool_config_name(params.alias, params.tool_name)
+                    if params.tool_name is not None
+                    else None
+                ),
                 preflight=preflight,
             )
         except ConcurrencyConflictError as exc:
@@ -1633,6 +1707,26 @@ class ConnectorCatalogService:
         if key is not None:
             self._shared.check(key)
 
+    async def resolve_provider(
+        self, orchestrator: ConfigOrchestrator[VibeConfigSchema]
+    ) -> _ConnectorProvider | None:
+        """Resolve the current account's connector provider key off the event loop."""
+        return await _resolve_provider_async(orchestrator.config, self._credentials)
+
+    def cached_catalog(
+        self,
+        config: VibeConfigSchema,
+        *,
+        provider_key: _ConnectorProvider | None = None,
+    ) -> ResolvedConnectorCatalog | None:
+        """Return the in-memory catalog currently held for *config*, without I/O."""
+        if not config.enable_connectors:
+            return None
+        if provider_key is not None:
+            return self._shared.cached(provider_key)
+        key = _resolve_provider(config, self._credentials)
+        return self._shared.cached(key) if key is not None else None
+
     async def read_cached_catalog(
         self, orchestrator: ConfigOrchestrator[VibeConfigSchema]
     ) -> ResolvedConnectorCatalog | None:
@@ -1992,13 +2086,16 @@ async def _manage_connectors_url(
     config: VibeConfigSchema,
     identity_cache: IdentityCache,
     credentials: PlatformCredentialFactory | None = None,
+    *,
+    account_reads: SharedAccountGateway,
 ) -> str | None:
     """Build the console "manage connectors" link for the caller's tenant.
 
-    Resolves the org/workspace from the Mistral provider identity, independent of
-    the active model, and combines it with ``console_base_url``. Returns ``None``
-    when connectors are disabled, no Mistral provider/key is configured, or
-    identity cannot be resolved, so the UI can hide the link.
+    Prefers the authoritative org/workspace IDs from ``account-context`` when
+    available (OIDC sessions), falling back to ``/v1/users/me`` identity only
+    for API-key credentials, and combines them with ``console_base_url``.
+    Returns ``None`` when connectors are disabled, no Mistral provider/key is
+    configured, or tenant IDs cannot be resolved, so the UI can hide the link.
     """
     provider = _resolve_provider(config, credentials)
     if provider is None:
@@ -2006,18 +2103,36 @@ async def _manage_connectors_url(
     mistral_provider = config.get_mistral_provider()
     if mistral_provider is None:
         return None
-    # Identity lives under the versioned API base (/v1/users/me), not the bare
-    # server root that provider.base_url uses for the connectors bootstrap path.
-    identity = await identity_cache.resolve(
-        base_url=mistral_provider.api_base, credentials=provider.credentials
+    whoami = await account_reads.resolve_cached(
+        base_url=config.console_base_url,
+        credentials=provider.credentials,
+        timeout=_WHOAMI_TIMEOUT_SECONDS,
+        retry_after_s=_WHOAMI_RETRY_SECONDS,
     )
-    if identity is None or identity.organization is None or identity.workspace is None:
+    organization_id, workspace_id = resolve_tenant_ids(whoami)
+    if (not organization_id or not workspace_id) and await trusts_identity_tenant(
+        provider.credentials,
+        base_url=config.console_base_url,
+        principal=provider.principal,
+    ):
+        # Identity lives under the versioned API base (/v1/users/me), not the bare
+        # server root that provider.base_url uses for the connectors bootstrap path.
+        identity = await identity_cache.resolve(
+            base_url=mistral_provider.api_base, credentials=provider.credentials
+        )
+        organization_id, workspace_id = resolve_tenant_ids(
+            whoami,
+            fallback_organization_id=(
+                identity.organization.id if identity and identity.organization else None
+            ),
+            fallback_workspace_id=(
+                identity.workspace.id if identity and identity.workspace else None
+            ),
+        )
+    if not organization_id or not workspace_id:
         return None
     share_context = json.dumps(
-        {
-            "organizationId": identity.organization.id,
-            "workspaceId": identity.workspace.id,
-        },
+        {"organizationId": organization_id, "workspaceId": workspace_id},
         separators=(",", ":"),
     )
     console_base_url = config.console_base_url.rstrip("/")
@@ -2067,8 +2182,19 @@ def _resolve_catalog(
         if len(connectors) >= _MAX_CONNECTORS:
             truncated = True
             continue
+        is_builtin = _is_builtin_connector(raw_connector, raw_id=raw_id)
         try:
-            tools = _resolve_connector_tools(raw_connector, raw_id=raw_id)
+            tools = _resolve_connector_tools(
+                raw_connector,
+                raw_id=raw_id,
+                excluded_tools=(
+                    _WEB_SEARCH_CONNECTOR_EXCLUDED_TOOLS
+                    if _is_builtin_web_search(
+                        raw_connector, raw_id=raw_id, is_builtin=is_builtin
+                    )
+                    else frozenset()
+                ),
+            )
         except ConnectorCatalogValidationError as exc:
             logger.warning(
                 "Dropping connector that violates the bounded catalog contract",
@@ -2088,6 +2214,7 @@ def _resolve_catalog(
                 auth_action=_auth_action(raw_connector.auth_action),
                 tools=tools,
                 diagnostics=_bounded_diagnostics(raw_connector.bootstrap_errors),
+                is_builtin=is_builtin,
             )
         )
 
@@ -2181,7 +2308,10 @@ def _prepare_bootstrap_connectors(
 
 
 def _resolve_connector_tools(
-    raw_connector: _BootstrapConnector, *, raw_id: str
+    raw_connector: _BootstrapConnector,
+    *,
+    raw_id: str,
+    excluded_tools: frozenset[str] = frozenset(),
 ) -> tuple[ResolvedConnectorTool, ...]:
     """Resolve one connector's tools, raising on per-connector contract breaches."""
     # Drop a single unusable tool (malformed wire, oversized schema, missing name)
@@ -2191,6 +2321,8 @@ def _resolve_connector_tools(
     for raw_tool in raw_connector.tools:
         try:
             tool = _BootstrapTool.model_validate(raw_tool)
+            if tool.name.strip() in excluded_tools:
+                continue
             ui = connector_tool_ui(tool.meta)
             # An MCP App calls its app-only tools itself; the model never sees them.
             if not ui.model_visible:
@@ -2304,6 +2436,40 @@ def _cache_entry(
     }
 
 
+def _is_builtin_connector(raw_connector: _BootstrapConnector, *, raw_id: str) -> bool:
+    """Identify Mistral's builtin connectors without matching normalized aliases.
+
+    ``GET /v1/connectors/bootstrap`` does not currently emit ``is_builtin`` on
+    the wire: legacy DB-backed builtins carry a UUID ``id``, exact builtin
+    ``name`` (e.g. ``"web_search"`` after ``apply_connectors_swap``), and
+    ``template_ref=None``, while custom connectors in ``integrations`` receive
+    unique suffixed slugs whenever a global builtin occupies that name (or
+    carry non-matching raw wire names such as ``"web search"``). Persisting
+    ``is_builtin`` in the v3 cache preserves that distinction across reloads.
+    """
+    if raw_connector.is_builtin is not None:
+        return raw_connector.is_builtin
+    if raw_id in _BUILTIN_CONNECTOR_NAMES:
+        return True
+    if raw_connector.template_ref in _BUILTIN_CONNECTOR_NAMES:
+        return True
+    raw_name = (raw_connector.name or "").strip()
+    return raw_name in _BUILTIN_CONNECTOR_NAMES and raw_connector.template_ref is None
+
+
+def _is_builtin_web_search(
+    raw_connector: _BootstrapConnector, *, raw_id: str, is_builtin: bool
+) -> bool:
+    if not is_builtin:
+        return False
+    raw_name = (raw_connector.name or "").strip()
+    return _WEB_SEARCH_CONNECTOR_NAME in {
+        raw_id,
+        raw_connector.template_ref,
+        raw_name,
+    } or raw_name.startswith(f"{_WEB_SEARCH_CONNECTOR_NAME}_")
+
+
 def _connector_cache_payload(connector: ResolvedConnector) -> dict[str, object]:
     payload: dict[str, object] = {
         "id": connector.raw_id,
@@ -2313,6 +2479,7 @@ def _connector_cache_payload(connector: ResolvedConnector) -> dict[str, object]:
         "name": connector.alias,
         "display_name": connector.display_name,
         "protocol": "mcp",
+        "is_builtin": connector.is_builtin,
         "status": {"is_ready": connector.ready},
         "tools": [_tool_cache_payload(tool) for tool in connector.tools],
     }
@@ -2407,6 +2574,8 @@ def _connector_revision_payload(connector: ResolvedConnector) -> dict[str, objec
             for tool in connector.tools
         ],
         "diagnostics": list(connector.diagnostics),
+        # Only when True, so a non-builtin catalog keeps its existing revision.
+        **({"is_builtin": True} if connector.is_builtin else {}),
     }
 
 
@@ -2447,6 +2616,7 @@ __all__ = [
     "SharedConnectorCatalog",
     "connector_cache_fingerprint",
     "connector_source_enabled",
+    "connector_tool_config_name",
     "connector_tool_enabled",
     "normalize_connector_alias",
     "resolve_connector_selection",

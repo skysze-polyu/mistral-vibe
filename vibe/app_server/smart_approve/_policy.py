@@ -17,12 +17,12 @@ the Session lock, so the counters stay exact without serialising model calls.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
 import logging
-from typing import Protocol
+from typing import Final, Protocol
 
 from pydantic import JsonValue
 
@@ -59,6 +59,9 @@ DENY_CONTINUE_HINT = (
     "action -- a repeat asks the user to confirm it, rather than being blocked again."
 )
 NO_REASON = "Smart approve could not confirm this call is safe."
+BROWSER_APPROVAL_REASON = (
+    "Browser access uses your logged-in session and requires domain approval."
+)
 RULES_NOTE = "Auto-approved: allowed by your permission rules"
 SESSION_GRANT_NOTE = "Approved earlier this session"
 # Process calls that only observe or revoke processes the Session started under
@@ -92,6 +95,16 @@ class ClassificationTelemetry(Protocol):
     def tool_classification(self, properties: Mapping[str, JsonValue]) -> None: ...
 
 
+type ClassificationRecorder = Callable[
+    [GatedCall, Mapping[str, JsonValue]], Awaitable[None]
+]
+"""Persist a settled call's classification record."""
+
+SMART_APPROVE_FIELD: Final = "smart_approve"
+"""The ``tool-calls.jsonl`` field holding a call's classification record, the
+key a local Session's tool result carries it under (``_meta``)."""
+
+
 class SmartApprovePolicy:
     """The ``ToolCallPolicy`` a Session in Smart Approve mode is decided by."""
 
@@ -100,10 +113,12 @@ class SmartApprovePolicy:
         classifier: Classifier,
         telemetry: ClassificationTelemetry,
         sessions: SmartApproveSessions,
+        record: ClassificationRecorder | None = None,
     ) -> None:
         self._classifier = classifier
         self._telemetry = telemetry
         self._sessions = sessions
+        self._record = record
 
     async def decide(
         self, call: GatedCall, rules: RuleOutcome, facts: ConversationFacts
@@ -121,6 +136,18 @@ class SmartApprovePolicy:
                 state.start_turn(call.turn_id)
                 pending = self._decide_allowed(state, call, rules)
                 return self._finish(state, call, pending)
+        if _requires_browser_domain_approval(call):
+            # Browser tools share the user's logged-in cookies and sessions,
+            # and the classifier does not see the resolved page origin or
+            # element labels. Always escalate ungranted browser calls once per
+            # domain; once granted, subsequent calls hit `rules.allowed_by`.
+            async with state.lock:
+                state.start_turn(call.turn_id)
+                return self._finish(
+                    state,
+                    call,
+                    _Pending(AskUser(BROWSER_APPROVAL_REASON), classification=None),
+                )
         result = await self._classifier.classify(
             ClassificationRequest(
                 tool_name=call.tool_name,
@@ -140,7 +167,15 @@ class SmartApprovePolicy:
             return self._finish(state, call, pending)
 
     async def settled(self, call: GatedCall, settlement: Settlement) -> None:
-        await self.settle(call, settlement)
+        record = await self.settle(call, settlement)
+        if record is None or self._record is None:
+            return
+        try:
+            await self._record(call, record)
+        except Exception:  # the call is decided; only its record is lost
+            logger.warning(
+                "Classification of %s not recorded", call.tool_call_id, exc_info=True
+            )
 
     async def settle(
         self, call: GatedCall, settlement: Settlement
@@ -206,15 +241,15 @@ class SmartApprovePolicy:
                     ),
                     classification=None,
                 )
-            if rules.push_hold is not None:
+            if rules.git_hold is not None:
                 return _Pending(
-                    AskUser(_printable(rules.push_hold.reason)), classification=None
+                    AskUser(_printable(rules.git_hold.reason)), classification=None
                 )
             state.streak = 0
             return _Pending(Allow(RULES_NOTE), classification=None)
-        if rules.push_hold is not None and not rules.push_hold.can_remember:
+        if rules.git_hold is not None and not rules.git_hold.can_remember:
             return _Pending(
-                AskUser(_printable(rules.push_hold.reason)), classification=None
+                AskUser(_printable(rules.git_hold.reason)), classification=None
             )
         state.streak = 0
         granted = Classification(
@@ -397,6 +432,10 @@ class _Pending:
         return {key: value for key, value in properties.items() if value is not None}
 
 
+def _requires_browser_domain_approval(call: GatedCall) -> bool:
+    return call.tool_name.startswith("browser.") or call.tool_id.startswith("browser.")
+
+
 def _guarded_reason(call: GatedCall, rules: RuleOutcome) -> str | None:
     """Why this call must reach the user whatever the classifier says, if it must.
 
@@ -434,8 +473,8 @@ def _write_guard(call: GatedCall, rules: RuleOutcome) -> str | None:
             f"This writes {_printable(unplaced)}, which cannot be checked against "
             "the session's writable roots before it runs."
         )
-    if rules.push_hold is not None:
-        return _printable(rules.push_hold.reason)
+    if rules.git_hold is not None:
+        return _printable(rules.git_hold.reason)
     return None
 
 
@@ -485,4 +524,11 @@ def _call_key(call: GatedCall) -> tuple[str, str]:
     return call.tool_name, hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-__all__ = ["ClassificationTelemetry", "SmartApprovePolicy", "SmartApproveSessions"]
+__all__ = [
+    "BROWSER_APPROVAL_REASON",
+    "SMART_APPROVE_FIELD",
+    "ClassificationRecorder",
+    "ClassificationTelemetry",
+    "SmartApprovePolicy",
+    "SmartApproveSessions",
+]

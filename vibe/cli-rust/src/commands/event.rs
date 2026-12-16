@@ -23,6 +23,8 @@ pub enum CommandEvent {
     Skills(Box<crate::skills_browser::Event>),
     /// The `/context` breakdown read, with the generation it was requested at.
     Context(Box<(u64, crate::context_app::Event)>),
+    /// `/logout` cleared stored credentials; exit the TUI and print this line.
+    LoggedOut(String),
     /// A content command's markdown body.
     Result(String),
     /// An action outcome, mounted as a `✓` row.
@@ -80,8 +82,12 @@ pub enum CommandEvent {
         previous_session_id: Option<String>,
         seed: Option<QueuedPrompt>,
     },
+    /// `session/history/clear` failed; the screen shows the conversation again.
+    ClearFailed(String),
     /// `session/compact` answered with the replacement state.
     Compacted {
+        /// The session `session/compact` was sent to.
+        session_id: String,
         state: Box<crate::server::PublicSessionState>,
         status_id: String,
     },

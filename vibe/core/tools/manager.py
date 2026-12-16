@@ -19,6 +19,7 @@ from vibe.core.tools.base import BaseTool, BaseToolConfig, ToolPermission
 from vibe.core.tools.remote import MCPTool
 from vibe.core.utils import is_windows, name_matches, run_sync
 from vibe.observability.logging import logger
+from vibe.utils.session_environment import fallback_cwd
 
 if TYPE_CHECKING:
     from vibe.core.config import VibeConfigSchema
@@ -110,9 +111,10 @@ class ToolManager:
         scratchpad_dir: Path | None = None,
     ) -> None:
         self._config_getter = config_getter
-        self._cwd = (cwd or Path.cwd()).resolve()
+        self._cwd = (cwd or fallback_cwd()).resolve()
         self._harness_files = harness_files or get_harness_files_manager()
         self._scratchpad_dir = scratchpad_dir
+        self._saved_outputs_dir: Path | None = None
         self._permission_getter = permission_getter
         self._local_managed_shell_runtime_enabled = local_managed_shell_runtime_enabled
         self._mcp_registry = mcp_registry
@@ -488,6 +490,19 @@ class ToolManager:
             self._widened_roots = roots
             self._instances.clear()
 
+    @property
+    def saved_outputs_dir(self) -> Path | None:
+        """Where the session's tool outputs are saved, once it says."""
+        return self._saved_outputs_dir
+
+    def read_saved_outputs(self, directory: Path) -> None:
+        """Let read-only tools reach the session's saved tool outputs in
+        ``directory`` as if it were in the workdir.
+        """
+        with self._lock:
+            self._saved_outputs_dir = directory
+            self._instances.clear()
+
     def get(self, tool_name: str) -> BaseTool:
         """Get a tool instance, creating it lazily on first call.
 
@@ -522,6 +537,7 @@ class ToolManager:
             cwd=self._cwd,
             harness_files=harness_files,
             scratchpad_dir=self._scratchpad_dir,
+            saved_outputs_dir=self._saved_outputs_dir,
         )
         self._instances[tool_name] = (instance, widened)
         return instance

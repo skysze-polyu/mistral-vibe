@@ -20,6 +20,7 @@ from vibe.core.git.repo import (
     RepoPaths,
     _git_python,
     _repository_filter_overrides,
+    commit_is_stored,
     has_indexed_submodules,
     repository_is_trusted,
     sanitized_git,
@@ -52,6 +53,7 @@ from vibe.core.git.worktree.record import (
     WorktreeRecord,
     WorktreeRecordError,
     WorktreeRecoveryRecord,
+    WorktreeRemovalRunningError,
     managed_bucket_name,
     unattached_and_young,
     worktree_prune_lock,
@@ -89,6 +91,10 @@ def snapshot_ref(name: str, commit: str) -> str:
 
 
 class WorktreeError(GitError): ...
+
+
+class WorktreeBeingRemovedError(WorktreeError):
+    """A removal of the worktree is running, so nothing can take hold of it."""
 
 
 class BrokenCheckoutError(WorktreeError): ...
@@ -144,12 +150,23 @@ class PreparedWorktree:
     # None when copy-on-write creation was not asked for, or nothing was created.
     copy_on_write: CopyOnWriteOutcome | None = None
     checkout_ms: int | None = None
+    # The named branch existed before, locally or on the remote, rather than
+    # starting fresh from the base.
+    continues_branch: bool = False
 
     def inspect_for_cleanup(self) -> WorktreeCleanupState:
         """Inspect worktree state relative to the session-start HEAD.
 
         Commit counts intentionally use the worktree's current HEAD instead of
-        the named branch so detached-HEAD commits still block cleanup.
+        the named branch so detached-HEAD commits still block cleanup. The
+        walk stops at a parent that is not stored locally and does not count
+        it. A count of zero still means HEAD is reachable from the
+        session-start commit. When the session-start commit itself is not
+        stored, or when Git cannot walk past a commit that is not stored,
+        the commits are not counted, the checkout counts as not clean, and
+        its whole contents are saved before any removal. With the start
+        commit missing, an untrusted repository's snapshot refuses, since a
+        removed submodule can no longer be told apart.
         """
         git = _git_python()
         try:
@@ -157,16 +174,29 @@ class PreparedWorktree:
             options = untrusted_status_options(
                 repo, self.trust_store, trust_root=self.repo_root
             )
-            has_ignored_submodules = bool(
-                options and has_indexed_submodules(repo, base_commit=self.base_commit)
-            )
             status_lines = (
                 _unhooked(repo, trust_store=self.trust_store, trust_root=self.repo_root)
                 .status("--porcelain", "--untracked-files=all", *options)
                 .splitlines()
             )
-            new_commit_count = int(
-                repo.git.rev_list("--count", f"{self.base_commit}..HEAD").strip()
+            start_commit_missing = not commit_is_stored(repo, self.base_commit)
+            new_commit_count: int | None = None
+            if not start_commit_missing:
+                for walk in (("--missing=allow-any", "--count"), ("--count",)):
+                    try:
+                        new_commit_count = int(
+                            repo.git.rev_list(
+                                *walk, f"{self.base_commit}..HEAD"
+                            ).strip()
+                        )
+                    except git.git_command_error:
+                        continue
+                    break
+            has_ignored_submodules = bool(
+                options
+                and has_indexed_submodules(
+                    repo, base_commit=None if start_commit_missing else self.base_commit
+                )
             )
         except (git.invalid_git_repository_error, git.no_such_path_error) as e:
             raise BrokenCheckoutError(
@@ -180,6 +210,7 @@ class PreparedWorktree:
             or any(not line.startswith("??") for line in status_lines),
             has_untracked_files=any(line.startswith("??") for line in status_lines),
             new_commit_count=new_commit_count,
+            start_commit_missing=start_commit_missing,
         )
 
     def snapshot(self, *, admin_dir: Path | None = None) -> str:
@@ -222,9 +253,19 @@ class PreparedWorktree:
                     if not repository_is_trusted(
                         repo, self.trust_store, trust_root=self.repo_root
                     ):
-                        if has_indexed_submodules(repo, base_commit=self.base_commit):
+                        start_commit = (
+                            self.base_commit
+                            if commit_is_stored(repo, self.base_commit)
+                            else None
+                        )
+                        if has_indexed_submodules(repo, base_commit=start_commit):
                             raise UntrustedSnapshotError(
                                 "Cannot safely snapshot untrusted submodule contents; keep the worktree."
+                            )
+                        if start_commit is None:
+                            raise UntrustedSnapshotError(
+                                "Cannot safely snapshot without the commit the worktree "
+                                "started from; keep the worktree."
                             )
                         if _repository_filter_overrides(
                             repo, cwd=self.root if admin_dir is not None else None
@@ -344,7 +385,8 @@ class WorktreeRelease:
 class WorktreeCleanupState:
     has_uncommitted_changes: bool
     has_untracked_files: bool
-    new_commit_count: int
+    new_commit_count: int | None
+    start_commit_missing: bool
 
     @property
     def is_clean(self) -> bool:
@@ -361,7 +403,14 @@ class WorktreeCleanupState:
             reasons.append("uncommitted changes")
         if self.has_untracked_files:
             reasons.append("untracked files")
-        if self.new_commit_count:
+        if self.new_commit_count is None:
+            why = (
+                "the commit it started from is missing locally"
+                if self.start_commit_missing
+                else "its commits could not be counted"
+            )
+            reasons.append(f"its whole checkout ({why})")
+        elif self.new_commit_count:
             noun = "commit" if self.new_commit_count == 1 else "commits"
             reasons.append(f"{self.new_commit_count} {noun} added during this session")
         return tuple(reasons)
@@ -511,13 +560,16 @@ class WorktreeRepository:
             pending_hold = managed.hold_for_attachment()
             try:
                 _validate_existing_worktree(target, branch, paths.common_git_dir)
-                return self._build_prepared(
-                    name,
-                    branch,
-                    target,
-                    created=False,
-                    branch_created=False,
-                    pending_hold=pending_hold,
+                return replace(
+                    self._build_prepared(
+                        name,
+                        branch,
+                        target,
+                        created=False,
+                        branch_created=False,
+                        pending_hold=pending_hold,
+                    ),
+                    continues_branch=True,
                 )
             except BaseException:
                 if pending_hold is not None:
@@ -529,10 +581,12 @@ class WorktreeRepository:
             ) from e
 
         branch_created = not self._git.branch_exists(branch)
+        continues_branch = not branch_created
         # A branch only the remote has (a PR's) is continued, not restarted
         # from the default branch under the same name.
         if branch_created and start_point is None:
             start_point = self._git.remote_branch_ref(branch)
+            continues_branch = start_point is not None
         record = WorktreeRecord.new(
             name=name,
             branch=branch,
@@ -543,7 +597,7 @@ class WorktreeRepository:
         # would let a crash leave a worktree with no ownership record, which all
         # automatic cleanup must treat as unmanaged.
         self._record_starting_claim(claim, record, target)
-        return self._create(
+        prepared = self._create(
             claim,
             record,
             target,
@@ -552,6 +606,7 @@ class WorktreeRepository:
             on_progress=on_progress,
             base=base,
         )
+        return replace(prepared, continues_branch=continues_branch)
 
     def prepare_auto(
         self,
@@ -1010,8 +1065,12 @@ class ManagedWorktree:
                 return None
             try:
                 self.claim.add_holder(holder_id)
+            except WorktreeRemovalRunningError as exc:
+                raise WorktreeBeingRemovedError(
+                    f"Worktree {self.root} is being removed."
+                ) from exc
             except WorktreeRecordError as exc:
-                raise WorktreeError(f"Worktree {self.root} is being removed.") from exc
+                raise WorktreeError(f"Worktree {self.root}: {exc}") from exc
         return PendingSessionHold(claim=self.claim, holder_id=holder_id)
 
     def hold(
@@ -1032,8 +1091,12 @@ class ManagedWorktree:
         try:
             try:
                 self.claim.add_holder(session_id)
+            except WorktreeRemovalRunningError as exc:
+                raise WorktreeBeingRemovedError(
+                    f"Worktree {self.root} is being removed."
+                ) from exc
             except WorktreeRecordError as exc:
-                raise WorktreeError(f"Worktree {self.root} is being removed.") from exc
+                raise WorktreeError(f"Worktree {self.root}: {exc}") from exc
         finally:
             if pending_hold is not None:
                 pending_hold.release()

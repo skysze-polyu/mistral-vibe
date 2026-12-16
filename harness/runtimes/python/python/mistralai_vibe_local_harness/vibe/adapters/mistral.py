@@ -264,6 +264,7 @@ async def execute_mistral_completion(
             return await call_with_retries(
                 stream_once,
                 max_elapsed_time_s=config.retry_max_elapsed_time_s,
+                max_time_with_sleep_s=config.retry_max_time_with_sleep_s,
                 notices=notices,
                 completion_budget=config.completion_budget,
                 pricing=route.pricing,
@@ -286,6 +287,7 @@ async def execute_mistral_completion(
         return await call_with_retries(
             complete_once,
             max_elapsed_time_s=config.retry_max_elapsed_time_s,
+            max_time_with_sleep_s=config.retry_max_time_with_sleep_s,
             notices=notices,
             completion_budget=config.completion_budget,
             pricing=route.pricing,

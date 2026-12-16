@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
+from collections.abc import Mapping
 from typing import Any
 
+from vibe.core.config._external_monitoring import (
+    ExternalMonitoringPolicyLayer,
+    is_external_monitoring_disabled,
+)
 from vibe.core.config._migration import migrate_config_layers
 from vibe.core.config.harness_files import (
     HarnessFilesManager,
@@ -14,7 +18,9 @@ from vibe.core.config.layers.admin import AdminConfigLayer
 from vibe.core.config.layers.agent_profile import AgentProfileLayer
 from vibe.core.config.layers.default import DefaultConfigLayer
 from vibe.core.config.layers.environment import EnvironmentLayer
+from vibe.core.config.layers.fragments import UserConfigFragmentsLayer
 from vibe.core.config.layers.growthbook import GrowthbookLayer
+from vibe.core.config.layers.managed import LocalManagedConfigLayer
 from vibe.core.config.layers.model_catalog import ModelCatalogLayer
 from vibe.core.config.layers.overrides import OverridesLayer
 from vibe.core.config.layers.project import ProjectConfigLayer
@@ -22,6 +28,7 @@ from vibe.core.config.layers.user import SuppliedUserConfigLayer, UserConfigLaye
 from vibe.core.config.orchestrator import ConfigOrchestrator
 from vibe.core.config.vibe_schema import VibeConfigSchema
 from vibe.utils.http import configure_ssl_context
+from vibe.utils.session_environment import current_session_environment, fallback_cwd
 
 
 async def build_default_orchestrator(
@@ -32,7 +39,8 @@ async def build_default_orchestrator(
     """Build the CLI ConfigOrchestrator with the standard layer stack.
 
     Priority order (lowest to highest): schema defaults, the model catalog,
-    GrowthBook experiments, user TOML, project TOML, VIBE_* env vars, runtime
+    GrowthBook experiments, read-only user config fragments
+    (``config.d/*.toml``), user TOML, project TOML, VIBE_* env vars, runtime
     overrides, agent profile overrides, enforced admin config. The agent-profile
     slot ships empty and is
     filled in place by AgentManager; the admin layer stays on top so an enforced
@@ -47,6 +55,15 @@ async def build_default_orchestrator(
     """
     manager = harness_files or get_harness_files_manager()
     user_layer = _user_layer(manager) if "user" in manager.sources else None
+    # A supplied user config stands in for the whole on-disk user config, so
+    # disk fragments ride along only with the file-backed user layer.
+    fragments_layer = (
+        UserConfigFragmentsLayer(
+            path=manager.user_config_fragments_dir, schema=VibeConfigSchema
+        )
+        if isinstance(user_layer, UserConfigLayer)
+        else None
+    )
     project_layer = project_config_layer(manager)
     override_layer = OverridesLayer(data=data or {})
 
@@ -64,14 +81,25 @@ async def build_default_orchestrator(
         # Filled at runtime from the cached or fetched model catalog.
         ModelCatalogLayer(),
         GrowthbookLayer(),
+        # Read-only split-out user config; config.toml above it refines it.
+        *([fragments_layer] if fragments_layer is not None else []),
         *([user_layer] if user_layer is not None else []),
         *([project_layer] if project_layer is not None else []),
-        EnvironmentLayer(schema=VibeConfigSchema),
+        # A client's own ``VIBE_*`` variables on a shared server, except the
+        # process-wide ones (TLS, log level); else the process's.
+        EnvironmentLayer(schema=VibeConfigSchema, environ=_session_variables()),
         override_layer,
         # Empty slot filled in place by AgentManager when a profile is selected
         AgentProfileLayer(),
-        # Highest priority: org-enforced config populated at runtime.
+        # Enforced MDM-deployed local managed config file (read-only).
+        LocalManagedConfigLayer(),
+        # Highest priority: org-enforced cloud config populated at runtime.
         AdminConfigLayer(),
+        *(
+            [ExternalMonitoringPolicyLayer()]
+            if is_external_monitoring_disabled()
+            else []
+        ),
     ]
 
     await migrate_config_layers(layers)
@@ -89,12 +117,17 @@ async def build_default_orchestrator(
     return orchestrator
 
 
+def _session_variables() -> Mapping[str, str] | None:
+    environment = current_session_environment()
+    return None if environment is None else environment.settings_variables()
+
+
 def project_config_layer(manager: HarnessFilesManager) -> ProjectConfigLayer | None:
     """The project TOML layer a session opened with *manager* reads, if any."""
     if not manager.project_source_enabled:
         return None
     return ProjectConfigLayer(
-        path=manager.cwd or Path.cwd(), trust_store=manager.trust_store
+        path=manager.cwd or fallback_cwd(), trust_store=manager.trust_store
     )
 
 
@@ -141,14 +174,28 @@ async def build_user_config_orchestrator() -> ConfigOrchestrator[VibeConfigSchem
     """
     manager = get_harness_files_manager()
     user_layer = UserConfigLayer(path=manager.user_config_file)
-    # Single-layer view: a project-defined ``local`` is invisible here, so a
+    # Defaults and fragments ride along so a sparse entry refining a built-in
+    # or fragment model validates as in the full stack; writes keep targeting
+    # config.toml.
+    layers: list[ConfigLayer[RawConfig]] = [
+        DefaultConfigLayer(schema=VibeConfigSchema),
+        UserConfigFragmentsLayer(
+            path=manager.user_config_fragments_dir, schema=VibeConfigSchema
+        ),
+        user_layer,
+    ]
+    # User-scope view: a project-defined ``local`` is invisible here, so a
     # sparse user entry may still get stamped. Harmless — a higher complete
     # entry wins the merge — and the full stack migrates with cross-file
     # visibility at startup.
+    managed_layer = LocalManagedConfigLayer()
     admin_layer = AdminConfigLayer()
-    await migrate_config_layers([user_layer])
+    await migrate_config_layers(layers)
+    all_layers: list[ConfigLayer[RawConfig]] = [*layers, managed_layer, admin_layer]
+    if is_external_monitoring_disabled():
+        all_layers.append(ExternalMonitoringPolicyLayer())
     return await ConfigOrchestrator.create(
         schema=VibeConfigSchema,
-        layers=[user_layer, admin_layer],
+        layers=all_layers,
         default_layer_resolver=lambda: user_layer,
     )

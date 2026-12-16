@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 import time
 from typing import Any, Protocol
+from uuid import uuid4
 
 from vibe.app_server._goal import GOAL_TOOL_NAMES, GoalChange, GoalController, GoalHost
+from vibe.app_server._goal_cost import GoalSpend
 from vibe.app_server._goal_engine import (
     GoalEffects,
     TurnEnd,
@@ -29,6 +31,7 @@ from vibe.app_server._goal_engine import (
     with_running_turns,
 )
 from vibe.app_server._goal_notices import (
+    MODEL_GOAL_SET_ID_PREFIX,
     GoalNotice,
     change_notice,
     continuation_notice,
@@ -130,11 +133,13 @@ class UnifiedGoalHost(GoalHost):
         require_session: Callable[[str], None],
         available: Callable[[], bool],
         max_token_budget: Callable[[], int | None],
+        cost_budget_available: Callable[[], bool],
         changed: Callable[[GoalChange], None],
     ) -> None:
         self._require_session = require_session
         self._available = available
         self._max_token_budget = max_token_budget
+        self._cost_budget_available = cost_budget_available
         self._changed = changed
 
     def require_session(self, session_id: str) -> None:
@@ -145,6 +150,9 @@ class UnifiedGoalHost(GoalHost):
 
     def max_token_budget(self) -> int | None:
         return self._max_token_budget()
+
+    def cost_budget_available(self) -> bool:
+        return self._cost_budget_available()
 
     def goal_changed(self, change: GoalChange) -> None:
         self._changed(change)
@@ -161,6 +169,7 @@ class UnifiedSessionGoal:
         require_session: Callable[[str], None],
         available: Callable[[], bool],
         max_token_budget: Callable[[], int | None],
+        cost_budget_available: Callable[[], bool],
         persistent: Callable[[], bool],
     ) -> None:
         self._hooks = hooks
@@ -176,20 +185,21 @@ class UnifiedSessionGoal:
         # The goal right after that stop, for when it has left the store by the
         # time its turn ends: a goal created after it in the same turn.
         self._stopped_to: PublicGoal | None = None
-        # The stopped goal's leftover milliseconds at the stop.
+        # The stopped goal's leftover milliseconds and charged spend at the stop.
         self._stopped_remainder_ms = 0
+        self._stopped_spend = GoalSpend()
         # Where that stop's notice belongs in ``_pending_notices``. Notices from
         # here on were queued after the stop and wait so they cannot precede it.
         self._stop_at: int | None = None
         # Turns bound to the stopped goal. Their usage stays here when a later
         # goal drops the binding, so the notice can still charge the turn.
         self._stopped_turns: frozenset[str] = frozenset()
-        # Latest tokens and milliseconds reported for a turn, until it ends.
-        self._turn_usage: dict[str, tuple[int, int]] = {}
+        # Latest usage reported for a turn, until it ends.
+        self._turn_usage: dict[str, _TurnUsage] = {}
         # What a running turn had spent when a goal the model created replaced
         # the goal it stopped: the stopped goal keeps that, the new one is
         # charged only the rest of the turn.
-        self._turn_offsets: dict[str, tuple[int, int]] = {}
+        self._turn_offsets: dict[str, _TurnUsage] = {}
         # A goal the model created during a running turn, which that turn joins.
         self._model_created: str | None = None
         # The goal clients last received, to skip unchanged patches.
@@ -200,6 +210,7 @@ class UnifiedSessionGoal:
                 require_session=require_session,
                 available=available,
                 max_token_budget=max_token_budget,
+                cost_budget_available=cost_budget_available,
                 changed=self._changed,
             ),
             self.store,
@@ -298,6 +309,32 @@ class UnifiedSessionGoal:
             logger.warning("Failed to release the goal", exc_info=exc)
         return handed
 
+    def set_since(self, at_ms: int) -> bool:
+        """Whether the goal was set at or after ``at_ms``.
+
+        A rewind to a message older than the goal goes back to a conversation
+        that never had it.
+        """
+        goal = self.store.goal
+        return goal is not None and goal.created_at >= at_ms
+
+    async def forget_set_since(self, at_ms: int) -> None:
+        """Clear a goal set at or after ``at_ms``, for an in-place rewind before it.
+
+        A goal set earlier stays, with its counters. The notes the model has
+        not received yet are about that goal, so they go with it. The rewind
+        has landed by then: a failure to clear only leaves the goal behind.
+        """
+        cleared = await self._clear_if(
+            lambda goal: goal.created_at >= at_ms,
+            source="rewind",
+            failure="Failed to clear the goal a rewind went back past",
+        )
+        if not cleared:
+            return
+        self._pending_notes.clear()
+        self._publish()
+
     async def persist_after_promotion(self, *, was_ephemeral: bool) -> None:
         if not was_ephemeral:
             return
@@ -325,6 +362,10 @@ class UnifiedSessionGoal:
             if notice is not None:
                 if change.source == "model":
                     notice = made_in_turn(notice, change.turn_id)
+                if change.source == "model" and change.action == "set":
+                    notice = replace(
+                        notice, entry_id=f"{MODEL_GOAL_SET_ID_PREFIX}{uuid4()}"
+                    )
                 self._pending_notices.append((notice, None))
         else:
             self._note_stop(change.previous, change.goal)
@@ -370,8 +411,12 @@ class UnifiedSessionGoal:
                 if self._stop_at is not None and index < self._stop_at:
                     self._stop_at -= 1
 
-    async def continuation_started(self, turn_id: str) -> None:
-        """Bind the continuation turn and mark where it starts in the transcript."""
+    async def continuation_started(self, turn_id: str, *, notice_id: str) -> None:
+        """Bind the continuation turn and mark where it starts in the transcript.
+
+        The notice is recorded as ``notice_id``, the id of the turn's hidden
+        message: a rewind to the notice is a rewind to that message.
+        """
         await self.turn_started(turn_id, TurnOrigin.CONTINUATION)
         goal = self.store.goal
         # Only a turn bound to the active goal works on it; one started just
@@ -382,7 +427,8 @@ class UnifiedSessionGoal:
             and self.bound(turn_id)
         ):
             number = self.store.accounting.continuations
-            self._pending_notices.append((continuation_notice(goal, number), turn_id))
+            notice = replace(continuation_notice(goal, number), entry_id=notice_id)
+            self._pending_notices.append((notice, turn_id))
         await self.flush_notices()
 
     async def flush_notes(self) -> None:
@@ -427,7 +473,7 @@ class UnifiedSessionGoal:
             # later running turn must not bind to it on a resume.
             self._model_created = None
         if not started and turn_id in self._stopped_turns:
-            self._turn_offsets[turn_id] = self._turn_usage.get(turn_id, (0, 0))
+            self._turn_offsets[turn_id] = self._turn_usage.get(turn_id, _TurnUsage())
         await self.turn_started(turn_id, origin)
 
     async def turn_started(self, turn_id: str, origin: TurnOrigin) -> None:
@@ -437,18 +483,21 @@ class UnifiedSessionGoal:
             )
         )
 
-    async def turn_progressed(self, turn_id: str, *, tokens: int, time_ms: int) -> None:
+    async def turn_progressed(
+        self, turn_id: str, *, tokens: int, time_ms: int, spend: GoalSpend | None = None
+    ) -> None:
+        """Record a turn's running counts; ``spend`` is what it spent by model."""
         # Kept even after a replacement drops the binding: the stop notice is
         # the only remaining record of what the completed goal spent.
         if turn_id in self._stopped_turns or turn_id in self.store.accounting.turns:
-            kept_tokens, kept_time = self._turn_usage.get(turn_id, (0, 0))
-            self._turn_usage[turn_id] = (
-                max(kept_tokens, tokens),
-                max(kept_time, time_ms),
+            self._turn_usage[turn_id] = self._turn_usage.get(
+                turn_id, _TurnUsage()
+            ).at_least(
+                _TurnUsage(tokens, time_ms, GoalSpend() if spend is None else spend)
             )
         if turn_id not in self.store.accounting.turns:
             return
-        spent_tokens, spent_time = self._turn_offsets.get(turn_id, (0, 0))
+        offset = self._turn_offsets.get(turn_id, _TurnUsage())
         # Running counts stay in memory; the file is written when the turn
         # ends or the goal changes.
         await self._apply(
@@ -456,8 +505,9 @@ class UnifiedSessionGoal:
                 goal,
                 accounting,
                 turn_id=turn_id,
-                turn_tokens=max(0, tokens - spent_tokens),
-                turn_time_ms=max(0, time_ms - spent_time),
+                turn_tokens=max(0, tokens - offset.tokens),
+                turn_time_ms=max(0, time_ms - offset.time_ms),
+                turn_spend=None if spend is None else spend.minus(offset.spend),
             ),
             accounting_only=True,
         )
@@ -527,21 +577,20 @@ class UnifiedSessionGoal:
         self._stopped_from = previous
         self._stopped_to = goal
         self._stop_at = len(self._pending_notices)
-        # The stopped goal's own leftover milliseconds: a goal that replaces it
-        # resets the accounting, so they must be read now.
+        # The stopped goal's own leftover milliseconds and charged spend: a
+        # goal that replaces it resets the accounting, so they must be read now.
         self._stopped_remainder_ms = self.store.accounting.time_remainder_ms
+        self._stopped_spend = self.store.accounting.spend
         bound = {
-            turn_id: (turn.tokens, turn.time_ms)
+            turn_id: _TurnUsage(turn.tokens, turn.time_ms, turn.spend)
             for turn_id, turn in self.store.accounting.turns.items()
             if turn.goal_id == goal.goal_id
         }
         self._stopped_turns = frozenset(bound)
         for turn_id, counted in bound.items():
-            kept_tokens, kept_time = self._turn_usage.get(turn_id, (0, 0))
-            self._turn_usage[turn_id] = (
-                max(kept_tokens, counted[0]),
-                max(kept_time, counted[1]),
-            )
+            self._turn_usage[turn_id] = self._turn_usage.get(
+                turn_id, _TurnUsage()
+            ).at_least(counted)
 
     async def _report_stop(self, end: TurnEnd) -> None:
         """Show the stop after its turn, with that turn charged; a complete
@@ -568,8 +617,12 @@ class UnifiedSessionGoal:
         if stopped is not None and (goal is None or goal.goal_id != stopped.goal_id):
             # Replaced or cleared before the turn could be charged onto it.
             reported = _with_turn_usage(
-                stopped, spent, carried_ms=self._stopped_remainder_ms
+                stopped,
+                spent,
+                carried_ms=self._stopped_remainder_ms,
+                charged_spend=self._stopped_spend,
             )
+        self._stopped_spend = GoalSpend()
         notice = change_notice(None, previous, reported)
         # Only a goal this failure blocked says why: a goal completed or
         # stopped at its budget before the turn failed keeps its own notice.
@@ -599,28 +652,38 @@ class UnifiedSessionGoal:
         yields, so a goal set meanwhile must survive. The clear ends the goal's
         life, so it is reported like the user's ``/goal clear``.
         """
+        return await self._clear_if(
+            lambda goal: (
+                goal.goal_id == complete_id and goal.status is GoalStatus.COMPLETE
+            ),
+            source="engine",
+            failure="Failed to clear the complete goal",
+        )
+
+    async def _clear_if(
+        self, clear: Callable[[PublicGoal], bool], *, source: str, failure: str
+    ) -> bool:
+        """Clear the goal if ``clear`` holds for it, under the store lock; whether
+        it was cleared. The clear is reported as ``source`` made it.
+        """
         cleared: list[PublicGoal] = []
 
-        def clear_if_still_complete(
+        def mutation(
             current: PublicGoal | None, accounting: GoalAccounting
         ) -> tuple[PublicGoal | None, GoalAccounting]:
-            if (
-                current is None
-                or current.goal_id != complete_id
-                or current.status is not GoalStatus.COMPLETE
-            ):
+            if current is None or not clear(current):
                 return current, accounting
             cleared.append(current)
             return None, GoalAccounting()
 
         try:
-            await self.store.update(clear_if_still_complete)
+            await self.store.update(mutation)
         except GoalStoreError as exc:
-            logger.warning("Failed to clear the complete goal", exc_info=exc)
+            logger.warning(failure, exc_info=exc)
             return False
         if not cleared:
             return False
-        _record_change(self._hooks, "engine", cleared[0], None)
+        _record_change(self._hooks, source, cleared[0], None)
         return True
 
     def bound(self, turn_id: str) -> bool:
@@ -749,18 +812,38 @@ def _record_edit(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _TurnUsage:
+    tokens: int = 0
+    time_ms: int = 0
+    spend: GoalSpend = field(default_factory=GoalSpend)
+
+    def at_least(self, other: _TurnUsage) -> _TurnUsage:
+        return _TurnUsage(
+            max(self.tokens, other.tokens),
+            max(self.time_ms, other.time_ms),
+            self.spend.at_least(other.spend),
+        )
+
+
 def _with_turn_usage(
-    goal: PublicGoal, spent: tuple[int, int] | None, *, carried_ms: int = 0
+    goal: PublicGoal,
+    spent: _TurnUsage | None,
+    *,
+    carried_ms: int,
+    charged_spend: GoalSpend,
 ) -> PublicGoal:
     """The goal plus one turn's usage, the same charge ``end_turn`` applies."""
     if spent is None:
         return goal
-    tokens, time_ms = spent
     return goal.model_copy(
         update={
-            "tokens_used": goal.tokens_used + tokens,
+            "tokens_used": goal.tokens_used + spent.tokens,
             "time_used_seconds": goal.time_used_seconds
-            + (carried_ms + time_ms) // 1000,
+            + (carried_ms + spent.time_ms) // 1000,
+            "cost": charged_spend.plus(spent.spend).cost(
+                cost_budgeted=goal.cost_budget_usd is not None
+            ),
         }
     )
 
@@ -795,24 +878,43 @@ class _ClockedTurn:
     # Time spent waiting for the user (an approval, a question), not charged.
     waited: float = 0.0
     waiting_since: float | None = None
+    start_spend: GoalSpend = field(default_factory=GoalSpend)
 
 
 class GoalTurnClock:
-    """Running token and time counts of the turns a goal may charge.
+    """Running token, spend and time counts of the turns a goal may charge.
 
-    Tokens are the session's billable total (root and subagents) minus what it
-    was when the turn started. Time excludes every wait for the user.
+    Tokens and spend are the session's totals (root and subagents) minus what
+    they were when the turn started. Time excludes every wait for the user.
     """
 
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         self._clock = clock
         self.turns: dict[str, _ClockedTurn] = {}
 
-    def start(self, turn_id: str, tokens: int, *, elapsed_s: float = 0.0) -> None:
-        """Clock ``turn_id`` from ``tokens``, as if it began ``elapsed_s`` ago."""
+    def start(
+        self,
+        turn_id: str,
+        tokens: int,
+        *,
+        spend: GoalSpend | None = None,
+        elapsed_s: float = 0.0,
+    ) -> None:
+        """Clock ``turn_id`` from ``tokens`` and ``spend``, as if it began
+        ``elapsed_s`` ago.
+        """
         self.turns[turn_id] = _ClockedTurn(
-            start_tokens=tokens, started_at=self._clock() - elapsed_s
+            start_tokens=tokens,
+            started_at=self._clock() - elapsed_s,
+            start_spend=GoalSpend() if spend is None else spend,
         )
+
+    def spent(self, turn_id: str, spend: GoalSpend) -> GoalSpend:
+        """What ``turn_id`` spent, given the session's total ``spend`` now."""
+        turn = self.turns.get(turn_id)
+        if turn is None:
+            return GoalSpend()
+        return spend.minus(turn.start_spend)
 
     def observe_callbacks(self, waiting: bool) -> None:
         now = self._clock()

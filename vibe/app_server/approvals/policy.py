@@ -57,9 +57,10 @@ class GatedCall:
 
 
 @dataclass(frozen=True, slots=True)
-class PushHold:
+class GitHold:
     reason: str
     can_remember: bool = False
+    kind: Literal["risky_push", "skipped_hooks"] = "risky_push"
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,7 +70,9 @@ class RuleOutcome:
     allowed_by: Literal["rules", "session_grant"] | None
     """``None`` when the rules say "ask"."""
     shell_write_paths: tuple[str, ...]
-    """Files a shell command's redirects write, where Vibe can place them."""
+    """Files a shell command's redirects write, where Vibe can place them,
+    outside the writable roots and the temporary directories: the rules have
+    already dropped the others."""
     unplaced_shell_writes: tuple[str, ...]
     """Redirect targets Vibe cannot place before the shell runs."""
     writable_roots: tuple[str, ...]
@@ -83,7 +86,7 @@ class RuleOutcome:
     ``"reads all of ..."``); ``None`` when nothing."""
     powershell: bool = False
     """The shell line is PowerShell, which main's whole-line scan cannot read."""
-    push_hold: PushHold | None = None
+    git_hold: GitHold | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,9 +155,9 @@ __all__ = [
     "ConversationFacts",
     "Deny",
     "GatedCall",
+    "GitHold",
     "PolicyAnswer",
     "PolicyDecision",
-    "PushHold",
     "RuleOutcome",
     "Settlement",
     "ToolCallPolicy",

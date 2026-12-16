@@ -32,9 +32,10 @@ pub mod goal_row;
 pub mod highlight;
 pub(crate) mod hint_line;
 pub mod hooks;
+pub(crate) mod interrupt_keys;
 pub mod jump_to_bottom;
 pub(crate) mod list_cursor;
-mod list_hover;
+pub(crate) mod list_hover;
 pub mod list_scroll;
 pub mod loading;
 mod loading_area;
@@ -48,6 +49,7 @@ pub mod mode_picker;
 pub mod model_picker;
 pub mod narrator;
 pub mod notice;
+pub mod oidc_migration;
 pub mod plugins;
 mod popup_box;
 pub mod pr_row;
@@ -80,11 +82,13 @@ pub mod subagent_list;
 pub mod tab_cells;
 pub mod task_output;
 pub mod tasks_window;
+pub mod tenant_picker;
 pub mod theme;
 pub mod theme_picker;
 pub mod thinking_picker;
 pub mod todo;
 pub mod transcript;
+pub mod transcript_search;
 pub mod trust_folders;
 mod trust_folders_layout;
 mod trust_folders_paint;
@@ -95,6 +99,7 @@ pub mod trusted_folders_add;
 pub mod user_hint;
 pub mod visual_lines;
 pub mod voice_app;
+mod working_tip;
 
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::Frame;
@@ -105,9 +110,21 @@ use crate::focus::Focus;
 /// Lay out the screen and draw every component.
 pub fn draw(app: &mut App, f: &mut Frame) {
     app.chat_input.sync_mentions();
+    app.view.loading_selection_folds.rows.clear();
     code_preview::reset(app);
     let area = f.area();
+    app.view.screen_selection_region = selection::frame_region(area);
     draw_active_screen(app, f, area);
+    crate::selection::screen::keep_pane(app);
+    app.view.screen_selection_chrome.clear();
+    crate::selection::structure::collect_chrome(
+        f.buffer_mut(),
+        area,
+        &mut app.view.screen_selection_chrome,
+        |_, _| None,
+    );
+    // A selection over the whole frame paints last, over every surface it crosses.
+    selection::overlay_region(app, f, crate::selection::RegionId::Screen);
     list_hover::paint(app, f);
 }
 
@@ -160,6 +177,7 @@ fn draw_session_screen(app: &mut App, f: &mut Frame, area: ratatui::layout::Rect
         Focus::ContextApp => context_app::draw(app, f, area),
         Focus::McpOAuth => mcp_oauth::draw(app, f, area),
         Focus::ConnectorAuth => connector_auth::draw(app, f, area),
+        Focus::OidcMigration => oidc_migration::draw(app, f, area),
         Focus::Rewind => rewind::draw(app, f, area),
         Focus::ProviderKey => provider_key::draw(app, f, area),
         Focus::ThemePicker => theme_picker::draw(app, f, area),
@@ -169,6 +187,13 @@ fn draw_session_screen(app: &mut App, f: &mut Frame, area: ratatui::layout::Rect
         Focus::ModePicker => mode_picker::draw(app, f, area),
         // The rail's letters over the loop list keep the list drawn, like the other rail windows.
         Focus::Loops | Focus::Rail if app.loops.open => loops::draw(app, f, area),
+        // Navigation mode entered from an approval or question keeps its box drawn until a window opens.
+        Focus::Rail if app.approval.open && !crate::rail::window_open(app) => {
+            approval::draw(app, f, area)
+        }
+        Focus::Rail if app.question_app.open && !crate::rail::window_open(app) => {
+            question_app::draw(app, f, area)
+        }
         Focus::Goal => goal_panel::draw(app, f, area),
         Focus::Config => {
             draw_base(app, f, area);
@@ -185,11 +210,11 @@ fn draw_session_screen(app: &mut App, f: &mut Frame, area: ratatui::layout::Rect
 
 /// Input-box height: rendered chat rows, capped near 50vh.
 pub fn input_box_height(app: &App, area_width: u16, area_height: u16) -> u16 {
-    let max_content = (area_height / 2).max(3);
+    let max_content = (area_height / 2).max(1);
     let input = &app.chat_input;
     let lines =
         composer_layout::capped_height(&input.input, input.mode.marker(), area_width, max_content);
-    lines.clamp(3, max_content) + 2
+    lines.clamp(1, max_content) + 2
 }
 
 /// Transcript rows an expanded rail window leaves above the loading row.
@@ -204,8 +229,8 @@ fn draw_base(app: &mut App, f: &mut Frame, area: ratatui::layout::Rect) {
     // Paint the theme background on every cell first, since widgets set only fg.
     f.buffer_mut().set_style(area, theme::screen_style());
 
-    // `#loading-area`: 3 rows on a fresh session (narrator/hint), else 2.
-    let loading_height = loading_height(app, area.width, area.height);
+    // `#loading-area`: a blank row over 1 row by default, expanding for wrapping, failures or a notice above the rail.
+    let loading_height = loading_height(app, area.width);
     // The shared slash-command/file popup sits above the input box.
     completion_popup::reconcile_scroll(app, area.width);
     let popup_height = completion_popup::popup_height(app, area.width);
@@ -238,7 +263,16 @@ fn draw_base(app: &mut App, f: &mut Frame, area: ratatui::layout::Rect) {
             swapped = true;
         }
     }
-    transcript::draw(app, f, chunks[0]);
+    let (tail, tip_lines) = working_tip::layout(app, chunks[0], area.height);
+    let end = transcript::draw(app, f, chunks[0], tail);
+    let tip_area = working_tip::draw(app, f, chunks[0], end, tip_lines);
+    // The tip copies with the loading row: the transcript's selection, set by its draw, stops above it.
+    if !tip_area.is_empty() {
+        let selection = &mut app.view.selection_region.area;
+        selection.height = selection
+            .height
+            .min(tip_area.y.saturating_sub(selection.y + 1));
+    }
     crate::session_nav::settled(app);
     if swapped {
         let child_id = viewed_child.clone().unwrap_or_default();
@@ -281,6 +315,6 @@ fn draw_base(app: &mut App, f: &mut Frame, area: ratatui::layout::Rect) {
     bottom_bar::draw(app, f, chunks[6]);
     selection::overlay(app, f);
     code_preview::draw(app, f, chunks[0]);
-    draw_loading_area(app, f, chunks[1], area.height);
-    selection::loading_region(app, f, chunks[1]);
+    draw_loading_area(app, f, chunks[1]);
+    selection::loading_region(app, f, chunks[1], tip_area);
 }

@@ -6,6 +6,7 @@ use vibe_rs::update_notifier::cache::{
 use vibe_rs::update_notifier::gateway::{
     Update, UpdateGateway, UpdateGatewayCause, UpdateGatewayError, UpdateSource,
 };
+use vibe_rs::update_notifier::progress::{UpdateProgress, UpdateStep};
 use vibe_rs::update_notifier::update::{
     any_command_upgraded, command_source, entry_source_trusted, get_update_if_available,
     mark_update_as_dismissed, not_updated_reason, pending_update_from_cache, performed_upgrade,
@@ -14,6 +15,10 @@ use vibe_rs::update_notifier::update::{
 };
 
 const NOW: i64 = 1_000_000;
+
+fn progress() -> tokio::sync::watch::Sender<UpdateProgress> {
+    tokio::sync::watch::channel(UpdateProgress::default()).0
+}
 
 struct TempHome(std::path::PathBuf);
 
@@ -171,6 +176,41 @@ async fn fresh_cache_answers_without_the_gateway() {
 }
 
 #[tokio::test]
+async fn a_contended_check_does_not_replace_a_newer_check_result() {
+    assert_contended_check_keeps_result(NOW + 1).await;
+}
+
+#[tokio::test]
+async fn a_contended_check_does_not_replace_a_result_from_the_same_second() {
+    assert_contended_check_keeps_result(NOW).await;
+}
+
+async fn assert_contended_check_keeps_result(stored_at: i64) {
+    let home = TempHome::new("contended-check");
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(home.0.join(".cache.toml.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let gateway = FakeGateway::with(None);
+    let older = check(&gateway, "2.25.6", true);
+    tokio::pin!(older);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), &mut older)
+            .await
+            .is_err()
+    );
+    let competing = sourced("2.99.0", stored_at, "pypi");
+    home.seed(&competing);
+    drop(lock);
+
+    assert_eq!(older.await.unwrap(), None);
+    assert_eq!(home.read(), Some(competing));
+}
+
+#[tokio::test]
 async fn stale_cache_or_force_check_hits_the_gateway() {
     let home = TempHome::new("stale-cache");
     home.seed(&cache("2.99.0", NOW - 3 * 24 * 3600));
@@ -181,13 +221,14 @@ async fn stale_cache_or_force_check_hits_the_gateway() {
     assert!(result.should_notify);
     assert_eq!(gateway.calls(), 1);
 
-    // Force ignores even a fresh cache.
-    home.seed(&cache("2.99.0", NOW - 1000));
+    // An uncontended forced check can still replace a result from the same second.
+    home.seed(&sourced("2.99.0", NOW, "pypi"));
     let gateway = FakeGateway::with(Some(latest("3.0.0")));
     let result = check(&gateway, "2.25.6", true).await.unwrap().unwrap();
     assert_eq!(result.latest_version, "3.0.0");
     assert!(result.should_notify);
     assert_eq!(gateway.calls(), 1);
+    assert_eq!(home.read(), Some(sourced("3.0.0", NOW, "pypi")));
 }
 
 #[tokio::test]
@@ -361,7 +402,7 @@ async fn pending_update_from_cache_respects_dismissal_and_carries_its_source() {
         None
     );
 
-    mark_update_as_dismissed(&FileSystemUpdateCacheRepository, "2.99.0");
+    mark_update_as_dismissed(&FileSystemUpdateCacheRepository, "2.99.0").await;
     assert_eq!(
         pending_update_from_cache(&FileSystemUpdateCacheRepository, "2.25.6"),
         None
@@ -385,7 +426,19 @@ async fn a_landed_brew_revision_is_not_pending_on_the_next_launch() {
         Some("2.25.8+1".to_owned())
     );
 
-    record_revision_upgrade(&FileSystemUpdateCacheRepository, "2.25.8+1");
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(home.0.join(".cache.toml.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let persist = record_revision_upgrade(&FileSystemUpdateCacheRepository, "2.25.8+1");
+    tokio::pin!(persist);
+    let held = std::time::Duration::from_millis(50);
+    assert!(tokio::time::timeout(held, &mut persist).await.is_err());
+    drop(lock);
+    persist.await;
     assert_eq!(
         pending_update_from_cache(&FileSystemUpdateCacheRepository, "2.25.8"),
         None
@@ -404,7 +457,7 @@ async fn a_landed_brew_revision_is_not_pending_on_the_next_launch() {
 
     // A revision on a newer release is the bare release the new binary reports.
     home.seed(&sourced("2.25.9+1", NOW - 1000, "brew"));
-    record_revision_upgrade(&FileSystemUpdateCacheRepository, "2.25.9+1");
+    record_revision_upgrade(&FileSystemUpdateCacheRepository, "2.25.9+1").await;
     assert_eq!(home.read().unwrap().latest_version, "2.25.9");
     assert_eq!(
         pending_update_from_cache(&FileSystemUpdateCacheRepository, "2.25.9"),
@@ -413,10 +466,10 @@ async fn a_landed_brew_revision_is_not_pending_on_the_next_launch() {
 
     // Anything that is not a formula revision stays pending.
     home.seed(&sourced("2.26.0", NOW, "brew"));
-    record_revision_upgrade(&FileSystemUpdateCacheRepository, "2.26.0");
+    record_revision_upgrade(&FileSystemUpdateCacheRepository, "2.26.0").await;
     assert_eq!(home.read().unwrap().latest_version, "2.26.0");
     home.seed(&sourced("2.25.8+abc", NOW, "brew"));
-    record_revision_upgrade(&FileSystemUpdateCacheRepository, "2.25.8+abc");
+    record_revision_upgrade(&FileSystemUpdateCacheRepository, "2.25.8+abc").await;
     assert_eq!(home.read().unwrap().latest_version, "2.25.8+abc");
 }
 
@@ -556,6 +609,7 @@ async fn update_commands_run_with_plain_colors() {
         "echo \"$NO_COLOR:${FORCE_COLOR-unset}:${CLICOLOR_FORCE-unset}:$UV_NO_PROGRESS\""
             .to_owned(),
         terminate,
+        progress(),
     )
     .await;
     assert!(outcome.succeeded);
@@ -571,10 +625,30 @@ async fn a_progress_frame_does_not_hide_the_upgrade_line() {
         "printf 'Downloading mistral-vibe (34.6MiB)\\rUpdated mistral-vibe v3.0.4 -> v3.0.5\\n' >&2"
             .to_owned(),
         terminate,
+        progress(),
     )
     .await;
     assert_eq!(outcome.output, "Updated mistral-vibe v3.0.4 -> v3.0.5");
     assert!(performed_upgrade(&outcome));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn update_command_lines_advance_the_progress_as_they_arrive() {
+    // uv writes its steps to stderr, brew to stdout, `\r`-redrawn and colored; both pipes feed one progress.
+    let (sender, progress) = tokio::sync::watch::channel(UpdateProgress::default());
+    spawn_update_command(
+        "printf 'Downloading pydantic-core (1.9MiB)\\r' >&2; printf '\\033[34m==>\\033[0m Pouring mistral-vibe.tar.gz\\n'"
+            .to_owned(),
+        tokio::sync::watch::channel(false).1,
+        sender,
+    )
+    .await;
+    let progress = progress.borrow();
+    assert_eq!(progress.step, UpdateStep::Install);
+    assert!(progress
+        .log
+        .contains(&"Downloading pydantic-core (1.9MiB)".to_owned()));
 }
 
 #[cfg(unix)]
@@ -584,7 +658,11 @@ async fn a_terminated_update_command_stops_within_the_grace_window() {
     // asked to stop gently first, so a well-behaved command exits well before
     // the hard kill's 2s grace would end.
     let (terminate_update, terminate) = tokio::sync::watch::channel(false);
-    let running = tokio::spawn(spawn_update_command("sleep 30".to_owned(), terminate));
+    let running = tokio::spawn(spawn_update_command(
+        "sleep 30".to_owned(),
+        terminate,
+        progress(),
+    ));
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     terminate_update.send(true).expect("receiver alive");
     let settled = tokio::time::timeout(std::time::Duration::from_secs(5), running).await;
@@ -605,6 +683,7 @@ async fn a_terminated_update_command_does_not_wait_on_a_grandchild_pipe() {
     let running = tokio::spawn(spawn_update_command(
         "sleep 15 & wait".to_owned(),
         terminate,
+        progress(),
     ));
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     terminate_update.send(true).expect("receiver alive");
@@ -799,15 +878,15 @@ fn not_updated_reason_prefers_a_noop_summary_over_a_later_error() {
         not_updated_reason(&[noop.clone(), failed.clone()], UpdateSource::Uv),
         "Nothing to upgrade"
     );
-    // A brew offer reads brew's own line, not uv's foreign no-op summary.
+    // A brew offer reads brew's own error, not uv's foreign no-op summary.
     assert_eq!(
         not_updated_reason(&[noop.clone(), failed.clone()], UpdateSource::Brew),
-        "==> Downloading Homebrew API data"
+        "Error: mistral-vibe not installed"
     );
-    // Without a no-op, the first failed command's first line is the reason.
+    // Without a no-op, the failed command's error line is the reason.
     assert_eq!(
         not_updated_reason(std::slice::from_ref(&failed), UpdateSource::Brew),
-        "==> Downloading Homebrew API data"
+        "Error: mistral-vibe not installed"
     );
     // A PyPI offer has no command of its own: the old ordering applies.
     assert_eq!(
@@ -830,6 +909,29 @@ fn not_updated_reason_prefers_a_noop_summary_over_a_later_error() {
             UpdateSource::Uv
         ),
         "no update command reported an upgrade"
+    );
+}
+
+#[test]
+fn not_updated_reason_shows_uv_error_not_its_download_progress() {
+    let failed = UpdateCommandOutcome {
+        command: "uv tool upgrade mistral-vibe".to_owned(),
+        succeeded: false,
+        output: "Downloading mistralai-vibe-harness (24.4MiB)\nDownloading mistral-vibe (77.8MiB)\n Downloaded mistralai-vibe-harness\n Downloaded mistral-vibe\nerror: Failed to upgrade mistral-vibe\n  cause: Failed to install: mistralai_vibe_harness-0.1.33.whl\n  cause: Disk quota exceeded (os error 122)\n".to_owned(),
+    };
+    assert_eq!(
+        not_updated_reason(&[failed], UpdateSource::Uv),
+        "error: Failed to upgrade mistral-vibe\n  cause: Failed to install: mistralai_vibe_harness-0.1.33.whl\n  cause: Disk quota exceeded (os error 122)"
+    );
+    // Without an error line, the last line, not the first progress line.
+    let killed = UpdateCommandOutcome {
+        command: "uv tool upgrade mistral-vibe".to_owned(),
+        succeeded: false,
+        output: "Downloading mistral-vibe (77.8MiB)\nResolved 120 packages in 1.2s\n\n".to_owned(),
+    };
+    assert_eq!(
+        not_updated_reason(&[killed], UpdateSource::Uv),
+        "Resolved 120 packages in 1.2s"
     );
 }
 

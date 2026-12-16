@@ -4,9 +4,10 @@ from abc import ABC, abstractmethod
 import asyncio
 from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager, nullcontext
+import copy
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Self
 
 from jsonpatch import JsonPatchException, apply_patch
 from jsonpointer import JsonPointerException
@@ -142,6 +143,19 @@ class ConfigLayer[S: BaseModel](ABC):
         self._state: _LayerState[S] = _LayerState()
         self._lock = asyncio.Lock()
 
+    def __deepcopy__(self, memo: dict[int, object]) -> Self:
+        """A copy with a lock of its own. A copy taken while a load holds this
+        layer's lock would otherwise inherit it held, and nothing would ever
+        release it: every load of the copy would wait forever.
+        """
+        copied = type(self).__new__(type(self))
+        memo[id(self)] = copied
+        for key, value in vars(self).items():
+            vars(copied)[key] = (
+                asyncio.Lock() if key == "_lock" else copy.deepcopy(value, memo)
+            )
+        return copied
+
     # --- Overridable ---
 
     def check_lower_layers(self, lower: Sequence[tuple[str, dict[str, Any]]]) -> None:
@@ -151,6 +165,28 @@ class ConfigLayer[S: BaseModel](ABC):
         Accepts any by default.
         """
         del lower
+
+    def key_check_documents(
+        self, data: dict[str, Any]
+    ) -> Sequence[tuple[str, dict[str, Any]]]:
+        """The documents the schema checks for keys it does not use, as
+        ``(name, data)``; ``data`` is what this layer loaded.
+
+        The loaded data under the layer's name by default. A layer merged from
+        several files returns each file as ``<layer name>:<file name>``: the
+        merge keeps only declared keys, so a misspelt one is only seen there.
+        """
+        return ((self.name, data),)
+
+    def merge_documents(self, data: dict[str, Any]) -> Sequence[dict[str, Any]]:
+        """The documents the builder merges for this layer, lowest priority
+        first; ``data`` is what this layer loaded.
+
+        The loaded data by default. A layer merged from several files returns
+        each file, so the schema prepares each one before the merge and a later
+        file wins the way a higher layer would.
+        """
+        return (data,)
 
     async def _check_trust(self) -> bool:
         """Resolve whether this layer should be trusted.

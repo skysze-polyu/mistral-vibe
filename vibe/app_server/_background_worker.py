@@ -1,7 +1,7 @@
 """The app server's background worker: one child process, started on first use.
 
-Background work (worktree reaps and retention first; PR discovery, git status
-and other walks over every session next) runs Python for seconds at a time.
+Background work (worktree reaps and retention first; git status and other
+walks over every session next) runs Python for seconds at a time.
 On a thread of the app server it would hold the GIL that every session of a
 multiplexed process shares, and freeze them all while it runs; a process of
 its own does not.
@@ -23,7 +23,6 @@ from concurrent.futures import Future, InvalidStateError
 from dataclasses import dataclass, field
 import itertools
 import json
-import os
 import queue
 import subprocess
 import sys
@@ -34,6 +33,7 @@ from typing import IO, Any
 from vibe.app_server._background_worker_process import FLAG
 from vibe.core.paths import VIBE_HOME
 from vibe.observability.logging import logger
+from vibe.utils.session_environment import environ_snapshot
 
 _CLOSE_TIMEOUT_S = 2.0
 _IDLE_TIMEOUT_S = 60.0
@@ -264,7 +264,7 @@ class BackgroundWorker:
             # The worker reads VIBE_HOME as this process does, and stands
             # outside every worktree: on Windows a working directory cannot be
             # deleted.
-            env={**os.environ, "VIBE_HOME": str(home)},
+            env={**environ_snapshot(), "VIBE_HOME": str(home)},
             cwd=home,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )

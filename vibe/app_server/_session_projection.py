@@ -8,6 +8,7 @@ both call them, so the projection lives here, outside both.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -15,7 +16,8 @@ from http import HTTPStatus
 import json
 import os
 from pathlib import Path
-from typing import Any, Final, Literal, Protocol, cast, get_args
+import sys
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast, get_args
 
 from pydantic import TypeAdapter
 
@@ -32,15 +34,20 @@ from vibe.app_server._goal_notice_store import with_goal_notices
 from vibe.app_server._harness_errors import raise_unsupported
 from vibe.app_server._local_projects import LocalProject
 from vibe.app_server._loop_prompt import project_loop_preview, project_loop_queue
-from vibe.app_server._mcp_apps import SessionMcpApps
+from vibe.app_server._mcp_apps import SessionMcpApps, recorded_mcp_apps
 from vibe.app_server._model import ProtocolModel, validate_backend_wire
-from vibe.app_server._plugin_mention import plugin_hint_indices, public_user_preview
-from vibe.app_server._plugin_owners import SessionPluginOwners
+from vibe.app_server._plugin_mention import (
+    is_plugin_hint_context_entry,
+    plugin_hint_indices,
+    public_user_preview,
+)
+from vibe.app_server._plugin_owners import SessionPluginOwners, recorded_owners
 from vibe.app_server._projector import EventProjector, ProjectedUpdate
 from vibe.app_server._session_backend_port import (
     SessionBackendError,
     SessionBackendEvent,
 )
+from vibe.app_server._session_data_store import SessionDataStore
 from vibe.app_server._session_lease_poll import LeaseHolder
 from vibe.app_server._session_message import (
     is_session_message,
@@ -50,19 +57,28 @@ from vibe.app_server._session_message import (
 from vibe.app_server._session_seen_state import SessionSeenState
 from vibe.app_server._skill_invocation import (
     invoked_skill_payloads,
+    is_invoked_skill_context_entry,
     selected_skill_display_names,
     skill_invocation_display_names,
     without_skill_invocation_display,
 )
 from vibe.app_server._state import history_page
 from vibe.app_server._time import now_ms
+from vibe.app_server._tool_approvals import (
+    RecordedApproval,
+    apply_tool_approvals,
+    recorded_approvals,
+)
 from vibe.app_server._unified_history_projection import (
-    project_history_entry,
+    project_callback_entry,
     project_raw_history_entry,
 )
 from vibe.app_server._unified_scheduled_loops import ScheduledPrompt
 from vibe.app_server._utils import _REFUSED_CREDENTIAL_STATUSES, optional_time_ms
 from vibe.app_server.events import (
+    ArtifactCreated,
+    ArtifactDismissed,
+    ArtifactUpdated,
     HistoryEntryAdded,
     HistoryEntryUpdated,
     SessionSnapshot,
@@ -72,6 +88,7 @@ from vibe.app_server.events import (
     TurnQueueUpdated,
     TurnRetrying,
     TurnStarted,
+    TurnSteered,
 )
 from vibe.app_server.models import (
     AgentSummary,
@@ -104,12 +121,16 @@ from vibe.app_server.models import (
     ReadOnlyReason,
     RunningSessionStatus as VibeRunningSessionStatus,
     ScheduledLoop,
+    SkillEffectDetail,
     TokenUsage as VibeTokenUsage,
     TurnErrorCode,
 )
 from vibe.app_server.protocol import (
     SESSION_LIST_CURSOR_INVALID,
     SESSION_LIST_CURSOR_MISMATCH,
+    ArtifactCreatedParams,
+    ArtifactDismissedParams,
+    ArtifactUpdatedParams,
     HistoryEntryAddedParams,
     HistoryEntryUpdatedParams,
     LocalProjectCloudOwner,
@@ -132,9 +153,14 @@ from vibe.app_server.protocol import (
     TurnQueueUpdatedParams,
     TurnRetryingParams,
     TurnStartedParams,
+    TurnSteeredParams,
     TurnUserInputEntry,
 )
 from vibe.core.types import SessionMetadata, SessionProject
+
+if TYPE_CHECKING:
+    from vibe.app_server._host_effect_rows import HostRow
+    from vibe.core.plugins import ResolvedPluginSnapshot
 
 HISTORY_PAGE_WINDOW = 500
 # How many sessions' history windows ``HistoryWindows`` remembers.
@@ -166,8 +192,12 @@ _HARNESS_ERROR_CODES: Final[dict[str, TurnErrorCode]] = {
     "model_unauthorized": TurnErrorCode.INVALID_API_KEY,
     "model_credential_unavailable": TurnErrorCode.CREDENTIAL_UNAVAILABLE,
     "pricing_unavailable": TurnErrorCode.PRICING_UNAVAILABLE,
-    # Target runtime codes. Permanent failures (``completion_rejected``,
-    # ``completion_failed_permanently``) stay unmapped so no retry is offered.
+    # Target runtime codes. ``completion_rejected`` is a 4xx the runtime
+    # treats as permanent; it is a backend error here on purpose, as on the
+    # local runtime, which offers a retry after any failed request but a
+    # refused credential. The error's ``details`` keep the HTTP status.
+    # ``completion_failed_permanently`` stays unmapped so no retry is offered.
+    "completion_rejected": TurnErrorCode.BACKEND_ERROR,
     "completion_unavailable": TurnErrorCode.BACKEND_ERROR,
     "completion_failed": TurnErrorCode.BACKEND_ERROR,
     "completion_timed_out": TurnErrorCode.BACKEND_ERROR,
@@ -377,7 +407,11 @@ class HistoryProjections:
         self._display_roots: tuple[Path, ...] = ()
 
     def project(
-        self, window: Sequence[Mapping[str, Any]], display_roots: tuple[Path, ...]
+        self,
+        window: Sequence[Mapping[str, Any]],
+        display_roots: tuple[Path, ...],
+        *,
+        session_id: str,
     ) -> list[PublicHistoryEntry]:
         previous, self._by_id = self._by_id, {}
         # Displayed paths depend on the roots, so a moved workspace reprojects.
@@ -387,14 +421,20 @@ class HistoryProjections:
         for raw_entry in window:
             entry_id = raw_entry.get("id")
             if not isinstance(entry_id, str):
-                history.extend(project_raw_history_entry(raw_entry, display_roots))
+                history.extend(
+                    project_raw_history_entry(
+                        raw_entry, display_roots, session_id=session_id
+                    )
+                )
                 continue
             projected = previous.get(entry_id)
             if projected is None or projected.source is not raw_entry:
                 public_entries = (
                     projected.history
                     if projected is not None and projected.source == raw_entry
-                    else project_raw_history_entry(raw_entry, display_roots)
+                    else project_raw_history_entry(
+                        raw_entry, display_roots, session_id=session_id
+                    )
                 )
                 # The Harness rebuilds an entry once when it persists it, then
                 # repeats that object: keep the newer one to match it by identity.
@@ -416,6 +456,10 @@ class ProjectedHistory:
     has_older: bool
     apps_linked: bool = False
     """Whether ``entries`` already link their MCP app routes and plugin owners."""
+    older_cursor: str | None = None
+    """The cursor that reads the history before ``entries``, when the entries'
+    source has one: a Session that is open. A state read from a closed Session
+    names the first entry's ID instead, which that route reads as a cursor."""
 
 
 def read_response(  # noqa: PLR0913 - one read input per keyword, all keyword-only
@@ -444,16 +488,22 @@ def read_response(  # noqa: PLR0913 - one read input per keyword, all keyword-on
     started_by_session_id: str | None,
     projected_history: ProjectedHistory | None = None,
     read_only_reason: ReadOnlyReason | None = None,
+    # The rows the app server keeps for a target Session (``HostEffectRows``).
+    host_effects: Sequence[HostRow] = (),
+    tool_approvals: Mapping[tuple[str, str], RecordedApproval] | None = None,
 ) -> SessionReadResponse:
     display_roots = display_roots_for(cwd, workspace_roots)
     if projected_history is not None:
         # Already projected from Session API entries, one entry at a time.
         history = projected_history.entries
         has_older = projected_history.has_older
+        older_cursor = projected_history.older_cursor
         if projected_history.apps_linked:
             mcp_apps = None
             plugin_owners = None
+            tool_approvals = None
     else:
+        older_cursor = None
         entries = snapshot.state.history.entries
         history_limit = getattr(snapshot, "history_limit", len(entries))
         window, _before, older = _window_and_older(entries, history_limit)
@@ -462,10 +512,14 @@ def read_response(  # noqa: PLR0913 - one read input per keyword, all keyword-on
             [
                 entry
                 for raw_entry in window
-                for entry in project_raw_history_entry(raw_entry, display_roots)
+                for entry in project_raw_history_entry(
+                    raw_entry, display_roots, session_id=snapshot.state.session.id
+                )
             ]
             if projections is None
-            else projections.project(window, display_roots)
+            else projections.project(
+                window, display_roots, session_id=snapshot.state.session.id
+            )
         )
     history = with_app_server_entries(
         history,
@@ -473,6 +527,8 @@ def read_response(  # noqa: PLR0913 - one read input per keyword, all keyword-on
         goal_notices=goal_notices,
         mcp_apps=mcp_apps,
         plugin_owners=plugin_owners,
+        host_effects=host_effects,
+        tool_approvals=tool_approvals,
     )
     last_event_id = snapshot.watermark if event_id is None else event_id
     harness_retrying = getattr(snapshot.state, "retrying", None)
@@ -489,7 +545,9 @@ def read_response(  # noqa: PLR0913 - one read input per keyword, all keyword-on
             started_by_session_id=started_by_session_id,
             read_only_reason=read_only_reason,
         ),
-        history_before_cursor=history[0].id if history and has_older else None,
+        history_before_cursor=(
+            (older_cursor or history[0].id) if history and has_older else None
+        ),
         turns=(
             [public_turn(snapshot.state.latest_turn)]
             if snapshot.state.latest_turn is not None
@@ -532,19 +590,100 @@ def with_app_server_entries(
     goal_notices: Sequence[PublicNoticeEntry],
     mcp_apps: SessionMcpApps | None,
     plugin_owners: SessionPluginOwners | None,
+    host_effects: Sequence[HostRow] = (),
+    tool_approvals: Mapping[tuple[str, str], RecordedApproval] | None = None,
+    before_at: int | None = None,
 ) -> list[PublicHistoryEntry]:
     """A window of the Runtime's history with what the app server adds to it.
 
-    The app server keeps goal notices itself, links MCP app routes to their
-    tool effects and names the plugin of each plugin tool call and skill load;
-    ``has_older`` says whether older history exists.
+    The app server keeps goal notices itself, and a target Session's host
+    effect rows, which the local runtime keeps in its history; it links MCP app
+    routes to their tool effects, names the plugin of each plugin tool call
+    and skill load, and attaches recorded tool approvals; ``has_older`` says
+    whether older history exists.
     """
-    history = with_goal_notices(history, goal_notices, complete=not has_older)
+    # Host effects first: a goal notice that heads a turn's output goes before
+    # the worktree row there, as the local runtime records them.
+    history = with_goal_notices(
+        history,
+        [*host_effects, *goal_notices],
+        complete=not has_older,
+        before_at=before_at,
+    )
     if mcp_apps is not None:
         history = mcp_apps.apply(history)
     if plugin_owners is not None:
         history = plugin_owners.apply(history)
+    if tool_approvals:
+        history = apply_tool_approvals(history, tool_approvals)
     return history
+
+
+class StoredToolCalls:
+    """What a session's tool-call records add to its history, read without
+    opening it: the plugin, the MCP App, and the approval of each call.
+
+    It saw no call made, so every call takes only what it recorded, and
+    nothing is written. The records are read once, and only for a window with
+    a tool call or skill load: most windows of a long session have none.
+    """
+
+    def __init__(
+        self, session_dir: Path, session_id: str, *, include_approvals: bool = False
+    ) -> None:
+        self._session_dir = session_dir
+        self._session_id = session_id
+        self._include_approvals = include_approvals
+        self._recorded: (
+            tuple[
+                SessionMcpApps,
+                SessionPluginOwners,
+                dict[tuple[str, str], RecordedApproval],
+            ]
+            | None
+        ) = None
+
+    async def apply(self, state: PublicSessionState) -> PublicSessionState:
+        history = state.history or []
+        if not any(
+            _is_tool_call(entry, include_approvals=self._include_approvals)
+            for entry in history
+        ):
+            return state
+        if self._recorded is None:
+            records = await asyncio.to_thread(
+                SessionDataStore(self._session_dir).read_tool_calls,
+                session_id=self._session_id,
+            )
+            apps = SessionMcpApps()
+            apps.restore(recorded_mcp_apps(records))
+            owners = SessionPluginOwners(_no_plugins, opened_at=sys.maxsize)
+            owners.restore(recorded_owners(records))
+            self._recorded = (apps, owners, recorded_approvals(records))
+        apps, owners, approvals = self._recorded
+        return state.model_copy(
+            update={
+                "history": apply_tool_approvals(
+                    owners.apply(apps.apply(history)), approvals
+                )
+            }
+        )
+
+
+def _no_plugins() -> ResolvedPluginSnapshot:
+    from vibe.core.plugins import ResolvedPluginSnapshot
+
+    return ResolvedPluginSnapshot()
+
+
+def _is_tool_call(
+    entry: PublicHistoryEntry, *, include_approvals: bool = False
+) -> bool:
+    if not isinstance(entry, PublicEffectEntry):
+        return False
+    if include_approvals:
+        return True
+    return isinstance(entry.detail, GenericEffectDetail | SkillEffectDetail)
 
 
 def is_legacy_stop(entry: PublicHistoryEntry) -> bool:
@@ -580,13 +719,11 @@ def display_roots_for(
 def _public_active_callbacks(
     raw_callbacks: Sequence[object], display_roots: Sequence[Path]
 ) -> list[PublicCallbackEntry]:
-    callbacks: list[PublicCallbackEntry] = []
-    for raw_callback in raw_callbacks:
-        callback = project_history_entry(raw_callback, display_roots)
-        if not isinstance(callback, PublicCallbackEntry):
-            raise_unsupported("an active Harness callback with a non-callback entry")
-        callbacks.append(callback)
-    return callbacks
+    return [
+        callback
+        for raw_callback in raw_callbacks
+        if (callback := project_callback_entry(raw_callback, display_roots)) is not None
+    ]
 
 
 def harness_event_watermark(event: dict[str, Any]) -> int:
@@ -623,6 +760,19 @@ def _vibe_token_usage(usage: HarnessTokenUsage | None) -> VibeTokenUsage | None:
     return validate_backend_wire(
         VibeTokenUsage, usage.model_dump(mode="json", by_alias=True)
     )
+
+
+def _preview_of(session: HarnessPublicSession, metadata: SessionMetadata | None) -> str:
+    """The first prompt the app server recorded for a target Session, as a local
+    Session's preview is; else the runtime's preview, which is its last reply.
+    """
+    if (
+        metadata is not None
+        and metadata.runtime == "target"
+        and metadata.first_prompt_preview
+    ):
+        return metadata.first_prompt_preview
+    return session.preview
 
 
 def public_preview(preview: str) -> str:
@@ -668,7 +818,7 @@ def public_session(
         parent_session_id=session.parent_session_id,
         started_by_session_id=started_by_session_id,
         title=session.title,
-        preview=public_preview(session.preview),
+        preview=public_preview(_preview_of(session, metadata)),
         status=public_session_status(session.status),
         created_at=session.created_at,
         updated_at=session.updated_at,
@@ -1222,7 +1372,10 @@ def public_turn_queue(queue: object) -> PublicTurnQueue:
                 item.model_copy(
                     update={
                         "entries": [
-                            _project_queued_entry(entry) for entry in item.entries
+                            _project_queued_entry(entry)
+                            for entry in item.entries
+                            if not is_invoked_skill_context_entry(entry)
+                            and not is_plugin_hint_context_entry(entry)
                         ]
                     }
                 )
@@ -1472,10 +1625,40 @@ def event_envelope(event: object, event_id: int) -> SessionBackendEvent:
             emitted_at=emitted_at,
             turn=event.turn,
         )
+    elif isinstance(event, TurnSteered):
+        method = "turn/steered"
+        session_id = event.session_id
+        params = TurnSteeredParams(
+            event_id=event_id,
+            session_id=session_id,
+            emitted_at=emitted_at,
+            turn_id=event.turn_id,
+            message_entry_id=event.message_entry_id,
+            delivery_id=event.delivery_id,
+        )
     elif isinstance(event, StatsUpdated):
         method = "session/statsUpdated"
         session_id = event.params.session_id
         params = event.params.model_copy(update={"event_id": event_id})
+    elif isinstance(event, ArtifactCreated | ArtifactUpdated):
+        created = isinstance(event, ArtifactCreated)
+        method = "artifacts/created" if created else "artifacts/updated"
+        session_id = event.artifact.session_id
+        params = (ArtifactCreatedParams if created else ArtifactUpdatedParams)(
+            event_id=event_id,
+            session_id=session_id,
+            emitted_at=emitted_at,
+            artifact=event.artifact,
+        )
+    elif isinstance(event, ArtifactDismissed):
+        method = "artifacts/dismissed"
+        session_id = event.artifact.session_id
+        params = ArtifactDismissedParams(
+            event_id=event_id,
+            session_id=session_id,
+            emitted_at=emitted_at,
+            artifact=event.artifact,
+        )
     else:
         raise TypeError(f"Unsupported app-server event: {event!r}")
     return SessionBackendEvent(

@@ -1,8 +1,10 @@
-//! The bottom bar's styled parts: each tone's style.
+//! The bottom bar's styled parts: each tone's style, and where its links land.
 
+use ratatui::layout::Rect;
 use ratatui::style::Style;
-use ratatui::text::Span;
+use ratatui::text::{Line, Span};
 
+use super::bottom_bar::{BarLink, BarLinkAction};
 use super::footer_fit::{Form, Tone, GAUGE_SEP};
 use super::theme;
 
@@ -23,7 +25,6 @@ pub fn spans(form: Form) -> Vec<Span<'static>> {
 fn style(tone: Tone) -> Style {
     match tone {
         Tone::Muted => theme::muted_style(),
-        Tone::Text => theme::text(theme::foreground()),
         Tone::Gauge => gauge(theme::gauge_fill()),
         Tone::GaugeWarn => gauge(theme::warning()),
         Tone::GaugeAlarm => gauge(theme::error()),
@@ -32,4 +33,29 @@ fn style(tone: Tone) -> Style {
 
 fn gauge(fill: ratatui::style::Color) -> Style {
     theme::text(fill).bg(theme::gauge_track())
+}
+
+/// Each link's screen area in a bar drawn at `area`, from its `(from, to)` span range in `left`.
+pub fn link_areas(
+    left: &Line,
+    area: Rect,
+    links: Vec<(usize, usize, BarLinkAction)>,
+) -> Vec<BarLink> {
+    let x_at =
+        |span: usize| area.x + left.spans[..span].iter().map(Span::width).sum::<usize>() as u16;
+    links
+        .into_iter()
+        .map(|(from, to, action)| {
+            let x = x_at(from);
+            BarLink {
+                area: Rect {
+                    x,
+                    width: (x_at(to) - x).min(area.right().saturating_sub(x)),
+                    height: 1,
+                    ..area
+                },
+                action,
+            }
+        })
+        .collect()
 }

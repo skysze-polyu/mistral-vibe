@@ -195,6 +195,134 @@ fn api_key_sources_render_as_a_credential_line_or_precedence_list() {
     }
 }
 
+const SHELL_OVERRIDE_NOTE: &str = "- **Note**: ANTHROPIC\\_API\\_KEY is set in your shell and overrides the key saved by setup\\. Remove it from your shell and restart Vibe to use the saved key\\.";
+
+#[test]
+fn a_shell_key_over_a_saved_key_says_the_saved_one_is_unused() {
+    for (case, sources) in [
+        (
+            "saved in the keyring",
+            json!([
+                source("process_env", "in_use"),
+                source("os_keyring", "available")
+            ]),
+        ),
+        (
+            "saved in .env",
+            json!([
+                source("process_env", "in_use"),
+                source("vibe_home_env_file", "available"),
+            ]),
+        ),
+        (
+            "saved in .env, the keyring behind it",
+            json!([
+                source("process_env", "in_use"),
+                source("vibe_home_env_file", "available"),
+                {"kind": "os_keyring", "state": "available", "sameAsInUse": true},
+            ]),
+        ),
+    ] {
+        let text = render_provider_auth_section(&auth_view("api_key", sources));
+        assert!(text.ends_with(SHELL_OVERRIDE_NOTE), "{case}: {text}");
+    }
+}
+
+#[test]
+fn a_shell_key_over_a_key_setup_holds_says_the_held_one_is_unused() {
+    let text = render_provider_auth_section(&auth_view(
+        "api_key",
+        json!([
+            source("process_env", "in_use"),
+            {"kind": "process_env", "state": "available", "heldBySetup": true},
+            source("os_keyring", "available"),
+        ]),
+    ));
+    assert!(text.contains("2. Kept in memory by setup"), "{text}");
+    assert!(
+        text.ends_with(
+            "- **Note**: ANTHROPIC\\_API\\_KEY is set in your shell and overrides the key \
+             you entered\\. Remove it from your shell and restart Vibe; sign in again \
+             if that key is not used\\."
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn no_shell_override_note_without_a_saved_key_or_a_shell_key() {
+    let held = json!({"kind": "process_env", "state": "in_use", "heldBySetup": true});
+    for (case, sources) in [
+        ("shell key alone", json!([source("process_env", "in_use")])),
+        (
+            "saved key in use",
+            json!([
+                source("os_keyring", "in_use"),
+                source("vibe_home_env_file", "available")
+            ]),
+        ),
+        (
+            "saved store unreadable",
+            json!([
+                source("process_env", "in_use"),
+                source("os_keyring", "unavailable"),
+            ]),
+        ),
+        (
+            "key held by setup",
+            json!([held, source("os_keyring", "available")]),
+        ),
+        (
+            "saved copy of the shell's own key",
+            json!([
+                source("process_env", "in_use"),
+                {"kind": "vibe_home_env_file", "state": "available", "sameAsInUse": true},
+            ]),
+        ),
+        (
+            ".env holds the shell's key, only the keyring differs",
+            json!([
+                source("process_env", "in_use"),
+                {"kind": "vibe_home_env_file", "state": "available", "sameAsInUse": true},
+                source("os_keyring", "available"),
+            ]),
+        ),
+        (
+            "setup holds the shell's key, a store differs",
+            json!([
+                source("process_env", "in_use"),
+                {"kind": "process_env", "state": "available", "heldBySetup": true, "sameAsInUse": true},
+                source("vibe_home_env_file", "available"),
+            ]),
+        ),
+        (
+            ".env unreadable, the keyring differs",
+            json!([
+                source("process_env", "in_use"),
+                source("vibe_home_env_file", "unavailable"),
+                source("os_keyring", "available"),
+            ]),
+        ),
+    ] {
+        let text = render_provider_auth_section(&auth_view("api_key", sources));
+        assert!(!text.contains("**Note**"), "{case}: {text}");
+    }
+}
+
+#[test]
+fn a_key_setup_holds_is_not_named_the_process_environment() {
+    let held = json!({"kind": "process_env", "state": "in_use", "heldBySetup": true});
+    let text = render_provider_auth_section(&auth_view(
+        "api_key",
+        json!([held, source("vibe_home_env_file", "available")]),
+    ));
+    assert!(
+        text.contains("  1. Kept in memory by setup · currently in use"),
+        "{text}"
+    );
+    assert!(!text.contains("Process environment"), "{text}");
+}
+
 #[test]
 fn none_auth_omits_the_credential_line() {
     let mut view = view("Devstral", "llamacpp", Some("http://127.0.0.1:8080/v1"));
@@ -249,6 +377,30 @@ fn env_file_path_outside_home_renders_the_absolute_path() {
         text.contains("- **Credential (ANTHROPIC\\_API\\_KEY)**: /etc/vibe/\\.env"),
         "{text}"
     );
+}
+
+#[test]
+fn cli_oidc_with_ignored_shell_api_key_renders_note() {
+    let mut view = auth_view("api_key", json!([source("cli_oidc", "in_use")]));
+    view["apiKeyEnvVar"] = json!("MISTRAL_API_KEY");
+    view["shellApiKeyIgnored"] = json!(true);
+    let text = render_provider_auth_section(&view);
+    assert!(
+        text.contains("- **Credential (MISTRAL\\_API\\_KEY)**: CLI OIDC session"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "- **Note**: MISTRAL\\_API\\_KEY is set in your shell but ignored \
+             (run `/logout` or set `VIBE_AUTH_MECHANISM=api_key` to use it)\\."
+        ),
+        "{text}"
+    );
+
+    // Without shellApiKeyIgnored, no note appears.
+    view["shellApiKeyIgnored"] = json!(false);
+    let quiet = render_provider_auth_section(&view);
+    assert!(!quiet.contains("**Note**"), "{quiet}");
 }
 
 #[test]

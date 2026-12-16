@@ -2,12 +2,13 @@ use crate::core::checkpoint::Checkpoint;
 use crate::core::config::{ContextSettings, HarnessConfig};
 use crate::core::conversation::ConversationSeed;
 use crate::core::error::{CoreError, RestoreError};
+use crate::core::features::usage::CommittedTokenUsage;
 use crate::core::state::{ActivePhase, ActiveTurn, HarnessState, StateInspection, TurnState};
 use crate::core::step_protocol::Action;
 use crate::core::step_protocol::{
     HarnessApplyResult, HarnessCommand, HarnessCommandRejection, HarnessInput, Inspection,
     OUTPUT_TYPE_MISMATCH_CODE, STEP_PROTOCOL_VERSION, SessionTransition, coded_invalid_command,
-    invalid_command,
+    invalid_command, invalid_configuration,
 };
 use crate::core::wire::message::{Message, StoredMessage};
 use crate::core::{advance_in_place, initial_state_with_history};
@@ -33,7 +34,7 @@ impl HarnessSession {
         config: HarnessConfig,
         initial_history: Vec<Message>,
     ) -> Result<Self, String> {
-        Self::create_with_conversation(config, initial_history, None)
+        Self::create_with_conversation(config, initial_history, None, None)
             .map_err(|error| error.to_string())
     }
 
@@ -43,26 +44,40 @@ impl HarnessSession {
     /// model facts and compaction model window, by the rules a model switch
     /// applies: a seed the first Turn could not compact to fit is refused with
     /// `ContextDoesNotFit`.
+    ///
+    /// `token_usage`, when given, is the usage the Session committed before
+    /// this Core, such as one a Runtime kept for a Session it continues. The
+    /// Session total starts from it; the Turn total and the context size start
+    /// absent, since no reply of this Core has measured them yet.
     pub(crate) fn create_with_conversation(
         config: HarnessConfig,
         initial_history: Vec<Message>,
         conversation: Option<ConversationSeed>,
+        token_usage: Option<CommittedTokenUsage>,
     ) -> Result<Self, RestoreError> {
         if conversation.is_some() && !initial_history.is_empty() {
             return Err(RestoreError::Invalid(
                 "initial history and conversation seed cannot both be supplied".into(),
             ));
         }
+        let waiting = conversation
+            .as_ref()
+            .map_or(0, ConversationSeed::waiting_notes);
         let imported = conversation.map(ConversationSeed::import).transpose()?;
         let initial_history = imported.as_ref().map_or(initial_history, |messages| {
             messages.iter().map(|item| item.message.clone()).collect()
         });
         let mut state = initial_state_with_history(config, initial_history)?;
+        state.committed_token_usage = token_usage;
         if let Some(imported) = imported {
             let mut messages = state.context.messages().to_vec();
             messages.retain(StoredMessage::is_generated_system);
             messages.extend(imported);
             state.context = crate::core::model_context::ModelContext::new(messages);
+            state
+                .context
+                .restore_waiting_context(waiting)
+                .map_err(RestoreError::Invalid)?;
             crate::core::validate_seeded_create(
                 state.config(),
                 state.resolved_tools(),
@@ -304,12 +319,43 @@ impl HarnessSession {
     pub(crate) fn pending_model_input(&self) -> Vec<Message> {
         self.state.pending_model_input()
     }
+
+    /// The model-facing names of the tools this Session runs itself: no tool
+    /// call Action reaches the Runtime for their calls.
+    #[cfg(feature = "python-binding")]
+    pub(crate) fn core_tool_names(&self) -> Vec<&'static str> {
+        crate::core::tools::execution::batch::core_tool_names(
+            self.state.config().settings.tools.programmatic.is_enabled(),
+        )
+    }
+
+    /// Whether the model's tool list offers `search_tool_functions` under the
+    /// Session's current tools.
+    #[cfg(feature = "python-binding")]
+    pub(crate) fn offers_tool_discovery(&self) -> bool {
+        self.state
+            .resolved_tools()
+            .top_level_tools()
+            .iter()
+            .any(|tool| crate::core::features::tool_discovery::is_direct_name(&tool.name))
+    }
+
+    /// The key of the tool each of `names` reaches as a top-level model call in
+    /// this Session, in order, or `None` for a name no top-level tool has.
+    #[cfg(feature = "python-binding")]
+    pub(crate) fn direct_tool_keys(
+        &self,
+        names: &[String],
+    ) -> Vec<Option<crate::core::HookToolKey>> {
+        self.state.resolved_tools().direct_tool_keys(names)
+    }
 }
 
 /// Renders a Core failure as a Session Protocol rejection.
 ///
 /// Core owns state and action-correlation decisions. This interface adds the
-/// wire command name and maps all other Core failures to `invalid_command`.
+/// wire command name and maps all other Core failures to `invalid_command`; a
+/// refused configuration names its setting in `details.field`.
 fn core_rejection(error: CoreError, command_type: &'static str) -> HarnessCommandRejection {
     match error {
         CoreError::QueueFull => HarnessCommandRejection::QueueFull,
@@ -327,10 +373,11 @@ fn core_rejection(error: CoreError, command_type: &'static str) -> HarnessComman
         CoreError::OutputTypeMismatch => {
             coded_invalid_command(OUTPUT_TYPE_MISMATCH_CODE, error.detail())
         }
-        CoreError::InvalidCommand { detail }
-        | CoreError::InvalidConfiguration { detail, .. }
-        | CoreError::ContextDoesNotFit { detail, .. }
-        | CoreError::Invariant { detail } => invalid_command(detail),
+        CoreError::InvalidConfiguration { field, detail }
+        | CoreError::ContextDoesNotFit { field, detail } => invalid_configuration(field, detail),
+        CoreError::InvalidCommand { detail } | CoreError::Invariant { detail } => {
+            invalid_command(detail)
+        }
     }
 }
 

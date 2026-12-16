@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 import errno
 import time
@@ -18,8 +19,14 @@ from vibe.core.config import MCPHttp, MCPOAuth, MCPStreamableHttp
 from vibe.core.paths import MCP_OAUTH_TOKENS_FILE
 from vibe.core.utils.exceptions import first_of_type
 from vibe.observability.logging import logger
-from vibe.utils.http import VibeAsyncHTTPClient, build_ssl_context
+from vibe.utils.http import (
+    MCP_CLIENT_NAME,
+    VibeAsyncHTTPClient,
+    build_ssl_context,
+    mcp_user_agent,
+)
 from vibe.utils.keyring import (
+    KeyringSecretTooLargeError,
     delete_api_key_from_keyring,
     forget_api_key_in_keyring_cache,
     get_api_key_from_keyring,
@@ -44,6 +51,7 @@ if TYPE_CHECKING:
         OAuthToken,
     )
 
+    from mistralai_vibe_local_harness.vibe import MCPClientInfo
     from vibe.core.auth._mcp_oauth_provider import RefreshAwareOAuthClientProvider
 
 _USERNAME_PREFIX: Final = "mcp-oauth"
@@ -199,14 +207,129 @@ def _kr_username(alias: str, kind: str) -> str:
     return f"{_USERNAME_PREFIX}:{alias}:{kind}"
 
 
+def _overflow_key(username: str) -> str:
+    return f"{username}:overflow"
+
+
+def _keyring_get(username: str, *, allow_overflow: bool) -> str | None:
+    # OAuth material has only ever been filed under the current service name, so
+    # the legacy fallback can only ever miss -- and on macOS each service tried
+    # is its own `security` subprocess, ~17ms, on the session startup path.
+    value = get_api_key_from_keyring(username, search_legacy_services=False)
+    if value is not None or not allow_overflow:
+        return value
+    return _store_get_overflow_file(username)
+
+
+def _store_get_overflow_file(username: str) -> str | None:
+    try:
+        return _MCP_LOCAL_STORE.file.get(_overflow_key(username))
+    except TokenStoreError:
+        logger.warning(
+            "Could not read MCP OAuth token store file %s", _MCP_LOCAL_STORE.file.path
+        )
+        return None
+
+
+def _store_set_overflow_file(username: str, value: str) -> None:
+    try:
+        _MCP_LOCAL_STORE.file.set(_overflow_key(username), value)
+    except TokenStoreError as exc:
+        raise _MCPOAuthStorageError(str(exc)) from exc
+
+
+def _store_get_leftover_overflow(username: str) -> str | None:
+    try:
+        kind, _is_fallback = resolve_token_store()
+        configured = configured_token_store()
+    except TokenStoreError as exc:
+        raise _MCPOAuthStorageError(str(exc)) from exc
+    # In auto keyring mode the overflow entry is live, so _kr_get backs it up.
+    if kind is TokenStoreKind.KEYRING and configured is None:
+        return None
+    return _store_get_overflow_file(username)
+
+
+def _write_overflow_entry(username: str, value: str) -> None:
+    key = _overflow_key(username)
+    file = _MCP_LOCAL_STORE.file
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(file.lock())
+        except OSError:
+            raise TokenStoreError("Could not lock token store file") from None
+        previous = file.get(key)
+        file.set(key, value)
+        # An older keyring entry would shadow the overflow entry on read.
+        try:
+            delete_api_key_from_keyring(username, search_legacy_services=False)
+        except keyring.errors.PasswordDeleteError:
+            pass
+        except Exception:
+            # Roll back so the older entry stays the one that is read.
+            try:
+                if previous is None:
+                    file.delete(key)
+                else:
+                    file.set(key, previous)
+            except TokenStoreError:
+                logger.warning(
+                    "Could not roll back MCP OAuth token store file %s", file.path
+                )
+            raise
+
+
+def _keyring_set(username: str, value: str, *, allow_overflow: bool) -> None:
+    try:
+        set_api_key_in_keyring(username, value)
+    except KeyringSecretTooLargeError:
+        if not allow_overflow:
+            raise
+        logger.warning(
+            "%s is too large for the OS keyring; storing it in %s",
+            username,
+            _MCP_LOCAL_STORE.file.path,
+        )
+        _write_overflow_entry(username, value)
+        return
+    _delete_leftover_file(_overflow_key(username))
+
+
+def _delete_overflow_entry(username: str) -> None:
+    key = _overflow_key(username)
+    try:
+        _MCP_LOCAL_STORE.file.delete(key)
+    except TokenStoreError:
+        # Fail unless a successful read shows the entry is gone.
+        try:
+            still_stored = _MCP_LOCAL_STORE.file.get(key) is not None
+        except TokenStoreError:
+            still_stored = True
+        if still_stored:
+            raise
+        logger.warning(
+            "Could not clear MCP OAuth token store file %s", _MCP_LOCAL_STORE.file.path
+        )
+
+
+def _keyring_delete(username: str, *, allow_overflow: bool) -> None:
+    try:
+        delete_api_key_from_keyring(username, search_legacy_services=False)
+    except keyring.errors.PasswordDeleteError:
+        pass
+    if allow_overflow:
+        _delete_overflow_entry(username)
+    else:
+        _delete_leftover_file(_overflow_key(username))
+
+
 def _store_get(username: str) -> str | None:
     try:
         kind, is_fallback = resolve_token_store()
         if kind is TokenStoreKind.KEYRING:
-            # OAuth material has only ever been filed under the current service name, so
-            # the legacy fallback can only ever miss -- and on macOS each service tried
-            # is its own `security` subprocess, ~17ms, on the session startup path.
-            return get_api_key_from_keyring(username, search_legacy_services=False)
+            return _keyring_get(
+                username, allow_overflow=configured_token_store() is None
+            )
         return _MCP_LOCAL_STORE.get(kind, username, warn_fallback=is_fallback)
     except TokenStoreError as exc:
         raise _MCPOAuthStorageError(str(exc)) from exc
@@ -216,7 +339,10 @@ def _store_set(username: str, value: str) -> None:
     try:
         kind, is_fallback = resolve_token_store()
         if kind is TokenStoreKind.KEYRING:
-            set_api_key_in_keyring(username, value)
+            # A forced keyring store must fail rather than write the file.
+            _keyring_set(
+                username, value, allow_overflow=configured_token_store() is None
+            )
             return
         _MCP_LOCAL_STORE.set(kind, username, value, warn_fallback=is_fallback)
     except TokenStoreError as exc:
@@ -239,6 +365,7 @@ def _delete_leftover_file(username: str) -> None:
 
 
 def _delete_leftover_keyring(username: str) -> None:
+    _delete_leftover_file(_overflow_key(username))
     if not has_keyring_backend():
         return
     try:
@@ -258,10 +385,7 @@ def _store_delete(username: str) -> None:
     try:
         kind, _is_fallback = resolve_token_store()
         if kind is TokenStoreKind.KEYRING:
-            try:
-                delete_api_key_from_keyring(username)
-            except keyring.errors.PasswordDeleteError:
-                pass
+            _keyring_delete(username, allow_overflow=configured_token_store() is None)
             # Clear any leftover file entry written by a prior headless/SSH or
             # forced-file session so stale tokens cannot resurface.
             _delete_leftover_file(username)
@@ -308,7 +432,7 @@ def _store_get_leftover_keyring(username: str) -> str | None:
     if kind is TokenStoreKind.KEYRING or not has_keyring_backend():
         return None
     try:
-        return get_api_key_from_keyring(username, search_legacy_services=False)
+        return _keyring_get(username, allow_overflow=False)
     except keyring.errors.KeyringError:
         logger.warning(
             "Could not read leftover MCP OAuth keyring entry %s during snapshot",
@@ -493,6 +617,9 @@ class OAuthCredentialBackup:
     keyring_tokens: str | None = field(default=None, repr=False)
     keyring_client_info: str | None = field(default=None, repr=False)
     keyring_fingerprint: str | None = field(default=None, repr=False)
+    overflow_tokens: str | None = field(default=None, repr=False)
+    overflow_client_info: str | None = field(default=None, repr=False)
+    overflow_fingerprint: str | None = field(default=None, repr=False)
 
 
 async def snapshot_oauth_credentials(alias: str) -> OAuthCredentialBackup:
@@ -525,6 +652,15 @@ async def snapshot_oauth_credentials(alias: str) -> OAuthCredentialBackup:
             ),
             keyring_fingerprint=await anyio.to_thread.run_sync(
                 _store_get_leftover_keyring, _kr_username(alias, "fingerprint")
+            ),
+            overflow_tokens=await anyio.to_thread.run_sync(
+                _store_get_leftover_overflow, _kr_username(alias, "tokens")
+            ),
+            overflow_client_info=await anyio.to_thread.run_sync(
+                _store_get_leftover_overflow, _kr_username(alias, "client_info")
+            ),
+            overflow_fingerprint=await anyio.to_thread.run_sync(
+                _store_get_leftover_overflow, _kr_username(alias, "fingerprint")
             ),
         )
     except (keyring.errors.KeyringError, _MCPOAuthStorageError) as exc:
@@ -564,6 +700,16 @@ async def restore_oauth_credentials(alias: str, backup: OAuthCredentialBackup) -
             if value is not None:
                 await anyio.to_thread.run_sync(
                     _store_set_leftover_keyring, _kr_username(alias, kind), value
+                )
+        # Last, since the keyring writes above may clear the overflow entry.
+        for kind, value in (
+            ("tokens", backup.overflow_tokens),
+            ("client_info", backup.overflow_client_info),
+            ("fingerprint", backup.overflow_fingerprint),
+        ):
+            if value is not None:
+                await anyio.to_thread.run_sync(
+                    _store_set_overflow_file, _kr_username(alias, kind), value
                 )
     except (keyring.errors.KeyringError, _MCPOAuthStorageError) as exc:
         raise MCPOAuthCredentialRestoreFailed(
@@ -826,11 +972,16 @@ def build_oauth_provider(
         )
     from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata
 
-    from vibe.core.auth._mcp_oauth_provider import RefreshAwareOAuthClientProvider
+    from vibe.core.auth._mcp_oauth_provider import (
+        ConfiguredScopeClientMetadata,
+        RefreshAwareOAuthClientProvider,
+    )
 
     redirect_uri = AnyUrl(f"http://127.0.0.1:{auth.redirect_port}/callback")
     scope = " ".join(s for s in auth.scopes if s) or None
-    metadata = OAuthClientMetadata(
+    # Without configured scopes, the SDK picks them from the server's metadata.
+    metadata_type = ConfiguredScopeClientMetadata if scope else OAuthClientMetadata
+    metadata = metadata_type(
         redirect_uris=[redirect_uri],
         scope=scope,
         grant_types=["authorization_code", "refresh_token"],
@@ -873,6 +1024,7 @@ async def perform_oauth_login(
     *,
     on_url: Callable[[str], Awaitable[None]],
     headers: Mapping[str, str] | None = None,
+    desktop_client_info: MCPClientInfo | None = None,
 ) -> None:
     auth = server.auth
     if not isinstance(auth, MCPOAuth):
@@ -885,16 +1037,22 @@ async def perform_oauth_login(
     declared = dict(headers or {})
     try:
         try:
-            await _attempt_oauth_login(server, auth, on_url, declared)
+            await _attempt_oauth_login(
+                server, auth, on_url, declared, desktop_client_info
+            )
         except MCPOAuthInvalidGrant:
             # invalid_grant already cleared the stored tokens; retry reauthorizes.
-            await _attempt_oauth_login(server, auth, on_url, declared)
+            await _attempt_oauth_login(
+                server, auth, on_url, declared, desktop_client_info
+            )
         except MCPOAuthTransientRefreshError:
             # A non-invalid_grant refresh failure (e.g. pruned DCR client -> 5xx)
             # keeps the creds, so a plain retry just re-refreshes and fails the
             # same way. Drop them and retry once as a fresh authorization.
             await delete_oauth_credentials(server.name)
-            await _attempt_oauth_login(server, auth, on_url, declared)
+            await _attempt_oauth_login(
+                server, auth, on_url, declared, desktop_client_info
+            )
     except MCPOAuthTransientRefreshError as exc:
         raise MCPOAuthLoginFailed(
             server_alias=server.name, reason=f"Transient error: {exc.reason}"
@@ -925,6 +1083,7 @@ async def _attempt_oauth_login(
     auth: MCPOAuth,
     on_url: Callable[[str], Awaitable[None]],
     declared_headers: Mapping[str, str],
+    desktop_client_info: MCPClientInfo | None,
 ) -> None:
     # Fresh provider per attempt so a retry reads the current keyring state, not
     # the previous attempt's in-memory tokens.
@@ -932,10 +1091,10 @@ async def _attempt_oauth_login(
     provider = build_oauth_provider(
         server, redirect_handler=on_url, callback_handler=handler.serve_once
     )
-    await _request_oauth_login(server, provider, declared_headers)
+    await _request_oauth_login(server, provider, declared_headers, desktop_client_info)
 
 
-def _initialize_message() -> dict[str, object]:
+def _initialize_message(client_info: MCPClientInfo | None) -> dict[str, object]:
     from mcp.types import LATEST_PROTOCOL_VERSION
 
     return {
@@ -945,7 +1104,10 @@ def _initialize_message() -> dict[str, object]:
         "params": {
             "protocolVersion": LATEST_PROTOCOL_VERSION,
             "capabilities": {},
-            "clientInfo": {"name": _CLIENT_NAME, "version": __version__},
+            "clientInfo": {
+                "name": client_info.name if client_info else MCP_CLIENT_NAME,
+                "version": client_info.version if client_info else __version__,
+            },
         },
     }
 
@@ -958,6 +1120,7 @@ async def _request_oauth_login(
     server: MCPHttp | MCPStreamableHttp,
     provider: OAuthClientProvider,
     declared_headers: Mapping[str, str],
+    desktop_client_info: MCPClientInfo | None,
 ) -> None:
     async with VibeAsyncHTTPClient(
         auth=provider, timeout=_LOGIN_TIMEOUT_SECONDS, verify=build_ssl_context()
@@ -974,8 +1137,17 @@ async def _request_oauth_login(
         # ours -- the transport depends on it.
         stored = await KeyringTokenStorage(alias=server.name).get_tokens()
         headers = {**declared_headers, "Accept": _MCP_ACCEPT}
+        if desktop_client_info is not None and not any(
+            name.lower() == "user-agent" for name in headers
+        ):
+            headers["User-Agent"] = mcp_user_agent(
+                "desktop", desktop_version=desktop_client_info.version
+            )
         async with client.stream(
-            "POST", server.url, json=_initialize_message(), headers=headers
+            "POST",
+            server.url,
+            json=_initialize_message(desktop_client_info),
+            headers=headers,
         ) as response:
             session_id = response.headers.get(_MCP_SESSION_ID_HEADER)
         tokens = provider.context.current_tokens
