@@ -636,6 +636,119 @@ the `caller` sent with the call.
 Model arguments never select the caller or Code session.
 No HTTP listener, bridge token, MCP marker or capability file is used.
 
+#### Client-callback lifecycle hooks (`hooks/invoke`)
+
+A client connected to a dedicated app server can register out-of-process
+lifecycle hooks at `initialize` by advertising
+`capabilities.clientHooks: ["hooks/invoke"]` and
+`capabilities.clientHookDefinitions: [{id, type, name?, match?, timeoutSeconds?, onError?}]`:
+
+- `id`: unique hook identifier across the connection (`1-128` chars from
+  `[A-Za-z0-9._/-]`). Compiled into an internal `client:<id>:<fingerprint>`
+  Core binding scoped to its id, type, matcher, and error policy.
+- `type`: one of `"pre_tool"`, `"post_tool"`, `"pre_agent"`, `"post_agent"`,
+  `"pre_llm"`, or `"post_llm"`.
+- `name`: optional display label for notices (defaults to `id`).
+- `match`: optional call-time matcher using the same dialect as `hooks.toml`
+  (`*`, case-insensitive `fnmatch` glob, or `re:<regex>`), applied against tool
+  names for `pre_tool`/`post_tool` and agent names (plus `main` for main
+  sessions) for `pre_agent`/`post_agent`/`pre_llm`/`post_llm`.
+- `timeoutSeconds`: optional positive finite timeout capped at `300` seconds
+  (defaults to `60`).
+- `onError`: `"allow"` (default, fail-open with a warning notice) or `"block"`
+  (fail-closed with an error notice; valid only for strict hook types:
+  `pre_tool`, `post_tool`, `pre_agent`, `pre_llm`, `post_llm`).
+
+Registration fails with `invalid_params` when `clientHookDefinitions` is
+non-empty without `"hooks/invoke"` in `capabilities.clientHooks`, when hook IDs
+are not unique, when any definition is invalid, when sessions are already
+active, when `VIBE_DISABLE_CLIENT_HOOKS=1` (`true`/`yes`, a per-process
+environment switch set by whoever launches the app server, not a fleet-wide or
+org-admin kill switch) disables client hooks on the server, or when connected
+to a shared or multi-channel app server (client hooks require a dedicated client
+session host). On success, `InitializeResponse` acknowledges the registered IDs
+in `registeredClientHooks`; clients requiring hook enforcement should verify
+`registeredClientHooks` before calling `session/start` or `session/resume`
+(older servers omit the field because unknown capabilities are ignored).
+Resuming an interrupted session whose saved bindings cannot be rebound cleanly
+with newly registered client hooks fails with `conflict` unless the caller
+interrupts the left turn (`interruptLeftTurn: true`, or an exhausted turn with
+`interruptUnrecoverableLeftTurn: true`). Forking a closed session
+(`session/fork`) that still has unfinished work under saved client hooks also
+fails with `conflict` even if the forking client registered the same hook
+definitions, because the closed source is not open on the connection; resume or
+interrupt the source session before forking it.
+
+When a matching hook point fires (on either the local harness or target
+runtime), the server sends **`hooks/invoke`**
+`{hookId, hookType, sessionId, turnId?, parentSessionId?, cwd, agentName?, input}`
+where `input` matches the point's payload:
+
+- `pre_tool`: `{toolName, toolCallId, toolInput}`
+- `post_tool`: `{toolName, toolCallId, toolInput, toolStatus, toolOutput?, toolOutputText, toolError?, durationMs?}`
+- `pre_agent`: `{inputKind, prompt, context?}`
+- `post_agent`: `{responseText}`
+- `pre_llm`: `{model?}`
+- `post_llm`: `{responseText, toolCalls, finishReason?, usage?}`
+
+The client answers with `{decision?, reason?, systemMessage?, toolInput?, additionalContext?, prompt?, hideMessage?}`
+(unknown keys and any explicitly supplied field inapplicable to `hookType`,
+including `null` or `false`, are rejected as invalid responses). `decision`
+defaults to `"allow"`; `"deny"` skips/blocks (`pre_tool`,
+`pre_agent`, `pre_llm`), replaces the tool result (`post_tool`), or requests a
+model retry with `reason` as feedback (`post_llm`, `post_agent`). Point-specific
+modifications mirror `hooks.toml` semantics: `toolInput` rewrites `pre_tool`
+arguments, `additionalContext` appends to `post_tool` results or `pre_agent`
+turns, `prompt` rewrites `pre_agent` user prompts, and `hideMessage: true` with
+`decision: "deny"` hides a local `pre_agent` user message. On target runtime
+sessions, `hideMessage: true` is silently downgraded to a plain `pre_agent` deny
+with an error notice (matching `hooks.toml` behavior on target sessions).
+
+Runtime semantics:
+
+- **Ordering**: Client hooks run after `hooks.toml` and plugin hooks in their
+  declared order. An earlier hook that denies short-circuits later hooks; a
+  `pre_tool` client hook sees arguments already rewritten by earlier hooks.
+- **Subagents**: Client hooks fire for subagent turns as well, with
+  `parentSessionId` set to the parent session ID. On `pre_agent`, `post_agent`,
+  `pre_llm`, and `post_llm`, `match` selects on the subagent's agent name
+  (main sessions also answer to the `main` alias).
+- **Concurrency**: Parallel tool calls may send concurrent `hooks/invoke`
+  requests over the same connection; clients must correlate replies by JSON-RPC
+  request `id`.
+- **Timeouts and errors**: On timeout, client disconnect, JSON-RPC error, or
+  malformed response, the server stops waiting immediately and applies the
+  hook's `onError` policy (`allow` = fail-open, `block` = fail-closed: skip for
+  `pre_tool`/`pre_agent`/`pre_llm`, clear tool result and sanitize failure
+  errors for `post_tool`, reject for `post_llm`). The server does not send a
+  cancel notification on timeout: the client handler may keep running and any
+  late response is dropped.
+- **Reconnect**: Sessions already open on the dedicated host keep their
+  compiled hook bindings across reconnects. On reconnectable transports
+  (`in_process`), registering `capabilities.clientHookDefinitions` while
+  sessions are still open is rejected (matching `clientToolDefinitions`: close
+  open sessions first before re-registering client hooks). If a reconnecting
+  client omits a hook ID from `capabilities.clientHookDefinitions` (or omits
+  `"hooks/invoke"`), the server does not send `hooks/invoke` for that hook and
+  applies its `onError` policy immediately (so a strict `onError: "block"`
+  `pre_tool` hook denies all matching tool calls until the session is closed and
+  reopened with matching hooks). On local runtime sessions with a non-empty
+  recovery journal, `interruptLeftTurn` / `interruptUnrecoverableLeftTurn` lets
+  a hookless client recover the session, while registering different client
+  hooks still refuses with `CONFLICT` so a newly registered strict hook cannot
+  be silently skipped. On target runtime sessions, if a restored session ever
+  invokes a persisted `client:*` binding that is absent from the active
+  connection (for example, bypassing the normal idle `config/write` rebind or
+  running under `tolerate_unbound`), the server honors the `onError` policy
+  encoded in the binding ID: `onError: "allow"` fails open (continuing or
+  accepting unchanged), `onError: "block"` (and any unparseable or unknown
+  `client:*` binding ID) fails closed on every strict-capable hook point
+  (`pre_tool`, `post_tool`, `pre_agent`, `pre_llm`, `post_llm`), and
+  `post_agent` (which is non-strict in Core) accepts. In every case the server
+  logs a warning naming the binding ID, hook point, and effective policy, and
+  records an `error` outcome on the session's `vibe.hook.triggered` telemetry
+  sink when reachable.
+
 A client that advertises `capabilities.sessionSpawn` in `initialize` hosts
 sessions the model starts: its sessions are offered Vibe's `start_session`
 tool, permission-gated like other Vibe tools (`ask` by default). The tool takes
@@ -945,8 +1058,8 @@ lives in memory only (a restart forgets it, so the first send after one is not
 delayed); a turn the user starts or a loop firing clears it and releases the
 sends waiting. A detached session keeps the hops of its first turn
 too, so detached starts stay paced.
-It also refuses `start_session` from a session attached to the one that started
-it (read from the starter the session saved, so it holds across restarts), and
+It also refuses `start_session` from a subagent, and from a session attached to the one that
+started it (that starter is read from what the session saved, so it holds across restarts), and
 past `MAX_TURN_STARTED_SESSIONS` (32) sessions started in one turn. Each refusal is a tool error whose `details.reason` is
 `session_depth`, `started_sessions` or `reply_pending` (`session_hops`, from
 older servers, no longer occurs). A turn a
@@ -1127,6 +1240,49 @@ lock can be a plugin or a Vibe version to update, or a Vibe or provider fault,
 so the app server logs a warning for it. Older
 app servers sent the same `harnessCode` with `internal_error`: a client matches
 on `harnessCode`, not on the code or the message.
+
+`session/start`, `session/resume`, `session/read` and `session/updated` states
+carry `capabilities` on their `PublicSession`: what the session supports, as
+booleans named like Desktop's session-host flags (`supportsSessionFork`,
+`supportsQueuedMessageSteering`, `supportsChangingModelsInSession`,
+`supportsSmartApprove`, ...). The server decides them from the host that runs
+the session, and a client only maps them to its UI: local and target sessions
+support everything the flags name. A flag the server does not send reads as
+unsupported. A state without the block (a listing row, an older server) tells a
+client nothing, so it gates nothing and lets the server refuse.
+
+The flags, and what each says the session can do (a flag marked * has no counterpart in Desktop's session-host flags):
+
+| Flag | The session supports |
+| --- | --- |
+| `supportsWorktrees` | Starting a session in a git worktree. |
+| `supportsHostSkills` | Skills the host provides. |
+| `supportsHostPlugins` | Plugins the host provides. |
+| `supportsUserHooks`* | The user's hooks run. |
+| `supportsLocalMcpServers`* | MCP servers run on this machine. |
+| `supportsQueuedMessageSteering` | Steering a running turn with a queued message. |
+| `supportsQueuedMessageEditing` | Editing a queued message. |
+| `supportsChangingModelsInSession` | Changing the model and the thinking level. |
+| `supportsChangingApprovalPolicyInSession` | Changing the approval policy. |
+| `supportsSmartApprove`* | Choosing Smart Approve among the policies. |
+| `supportsChangingAgentInSession`* | Switching agents. |
+| `supportsSessionFork` | Forking the session. |
+| `supportsSessionRewind` | Rewinding the session in place. |
+| `supportsSessionRewindFork`* | Rewinding into a new session that leaves this one whole. |
+| `supportsSessionSummarize` | Summarizing from a rewind point. |
+| `supportsSessionCompact` | Compacting the context. |
+| `supportsSessionClear`* | Starting a new conversation in the same session (`/clear`). |
+| `supportsSessionRelocate`* | Moving the session to another folder (`/cd`). |
+| `supportsTurnRetry` | Retrying a turn. |
+| `supportsGoals` | Goals. |
+| `supportsScheduledLoops` | Scheduled loops. |
+| `supportsBackgroundProcesses`* | Background processes. |
+| `supportsStoppingSubagents` | Stopping a subagent. |
+| `supportsFileUpload` | Attachments sent as inline data. |
+| `supportsPullRequestAutoFix` | Pull request subscriptions and actions, as in Desktop. The CLI reads it for `/pr`, which lists the session's pull requests; the server reports it true for local and target sessions whether or not the experimental auto-fix setting is on. |
+| `supportsLocalFolder`* | The session runs in a folder on this machine: its cwd, trust gate, `@` file index and file previews. |
+| `supportsShellCommands`* | Manual `!` shell commands. |
+| `supportsPromptQueue`* | A prompt typed while a turn runs waits in a queue. |
 
 Every `PublicSession` carries its `project` stamp (`{kind, id}`), null while
 unstamped. A listing gives an
@@ -1628,6 +1784,29 @@ the config it last read still decides its calls, and revoking any
 {"revoked": ["ra-1"], "failed": [], "approvals": []}
 ```
 
+### Scratchpad
+
+The agent saves working notes in a private per-session scratchpad with the
+`unified_harness_scratchpad` tool. **`session/scratchpad/read`** `{sessionId}`
+returns those notes so a client can show them without a model call; it writes
+nothing, and accepts a running turn. `sessionId` is the session the connection
+serves: a subagent's scratchpad is not read (`not_found`).
+
+It returns `{files: ScratchpadFile[], omittedFiles}`, sorted by path. Each
+`ScratchpadFile` is `{path, content, truncated}`: `path` is relative to the
+scratchpad, `content` is the note's text, and `truncated` is true when
+`content` stops before the end of the file. Paths and contents together stay
+within 100,000 characters: the note that crosses the limit is cut, and the
+notes after it are left out and counted in `omittedFiles`. A session whose
+agent saved no note returns no file. Like the tool, the read leaves out
+symbolic and hard links that may reach outside the scratchpad, and returns no
+file when the scratchpad directory itself is reached through a symlink.
+
+```json
+{"method": "session/scratchpad/read", "params": {"sessionId": "s1"}}
+{"files": [{"path": "plan.md", "content": "Ship it", "truncated": false}], "omittedFiles": 0}
+```
+
 ## Product resources and child sessions
 
 Resource APIs expose canonical public values rather than managers. When a
@@ -1741,7 +1920,9 @@ A refusal carries its reason in the JSON-RPC error's `data.code`:
   model call's `invalid_pre_hook_arguments`); the message names the failing
   path, never a value.
 - `mcp_app_tool_denied`: the approval policy, the user's tool filters or a
-  `pre_tool` hook refuse the tool.
+  `pre_tool` hook refuse the tool, or (on a target-runtime session) the host
+  cannot verify or persist the server's hook namespace before a
+  `session/mcpApp/callTool` or `session/mcpApp/readResource` request.
 - `mcp_app_resource_too_large`: the resource is over 5 MiB.
 - `mcp_app_server_failed`: the MCP server failed the request; `data.mcpCode`
   names how.
@@ -1822,17 +2003,13 @@ connection) can call them. A client finds support by calling
   `worktreeIds` (healthy managed worktrees no session claims any more),
   `brokenWorktreeIds` (managed worktrees whose Git checkout is broken and
   whose sessions are all deleted or archived — empty from a server before it),
-  and `unknownFolders` (`id`, `path`, `bytes`, `unverified`: folders of a
+  and `unknownFolders` (`id`, `path`, `bytes`: folders of a
   worktree bucket with no claim and no `.git`), with `reclaimableBytes` the
-  total of `worktreeIds` and verified `unknownFolders` (`brokenWorktreeIds`
+  total of `worktreeIds` and `unknownFolders` (`brokenWorktreeIds`
   are excluded from `reclaimableBytes` and left unselected by default in
   clients, because they are deleted as they are without saving to a git ref).
   A folder a saved session, active or archived, works in (its cwd or
-  a worktree its metadata lists) is not listed. A folder a cleanup answered
-  `too_large_to_check` for stays listed with `unverified: true` and is left
-  out of `reclaimableBytes`, until its own modification time changes or the
-  app server restarts; `unverified` is absent (false) from a server before
-  it.
+  a worktree its metadata lists) is not listed.
 - `storage/sessions/delete` takes `sessionIds` and is a plain delete of
   those sessions, archived or not, exactly as `session/delete` deletes one:
   each goes through it, one at a time, unless a live process holds its
@@ -1870,47 +2047,63 @@ connection) can call them. A client finds support by calling
   `session/delete` this is best effort: the answer stays `{}` whether or not
   the worktree went, and a failure is only logged. Clients need not remove a
   deleted session's worktree themselves.
-- `storage/leftovers/clean` takes `worktreeIds`, `brokenWorktreeIds`
-  (optional, defaults to `[]`), and `folderIds` and answers `removed` (ids)
-  and `kept` (`id`, `reason`: `claimed`, `in_use`, `kept_dirty`, `not_found`,
-  `unsafe`, `error` or `too_large_to_check`); one item failing is kept with
-  `error` and never stops the others, and an id no path can hold (a NUL byte,
-  say) is kept as `unsafe`. When the call fails as a whole, what it removed
-  before is still answered in `removed`. Every check runs again at removal
-  time. A worktree sent in `worktreeIds` is kept while a session folder its
-  claim names is on disk, or while its claim names no session and is younger
-  than 10 minutes; then it goes through the plain snapshotted worktree
-  removal: kept while a live process holds it or it is being created, and
-  kept as `error` if its checkout is broken so `worktreeIds` never deletes
-  without a git snapshot. When it has uncommitted changes, untracked files or
-  commits since it was created, they are saved before its folder goes as one
-  commit, on top of its HEAD, at `refs/vibe/reaped/<name>-<sha>` (`<sha>`
-  the first 12 hex digits of that commit), so committed but unpushed work
-  stays reachable from that ref even though the branch Vibe created is
-  deleted; ignored files, and commits no longer reachable from HEAD, are not
-  saved. A later removal of a worktree with the same name gets a ref of its
-  own; a snapshot an older Vibe saved keeps its plain
-  `refs/vibe/reaped/<name>`. A broken managed worktree sent explicitly in
-  `brokenWorktreeIds` (missing `.git`, corrupt/dangling `gitdir`, or broken
-  admin dir) whose sessions are all deleted or archived and that has no live
-  holders is moved to `.trash` and deleted as-is without a git snapshot
-  (keeping its branch and removing only its own admin entry under
-  `<common_dir>/worktrees/` when its source repo is trusted); a broken
-  worktree of an active session is kept `claimed`, and a healthy worktree
-  sent in `brokenWorktreeIds` clears any stale broken mark and falls back to
-  snapshotted removal when no session folder remains on disk (or is kept
-  `claimed` when an archived session folder still exists). Nothing else
-  records the removal. A folder must be a real folder directly in a bucket,
-  strictly inside the worktrees root (no symlink), with no claim, no
-  `.git`, no saved session working in it (kept `claimed`; an open one is
-  `in_use`), and nothing in it, folder or file, at any depth, changed in the
-  last 10 minutes (writes through a memory mapping that have not updated a
-  file's time yet are not seen). That check gives up after 5 seconds or a
-  million entries; a folder it could not finish is kept as
-  `too_large_to_check`, and stays listed in
-  `leftoverCleanup.unknownFolders` with `unverified: true`, out of its
-  `reclaimableBytes`, until the folder's own modification time changes or
-  the app server restarts. A removal starts a refresh.
+- `storage/leftovers/clean` takes required `operationId` (a client-chosen
+  non-empty string echoed on progress notifications and required by
+  `storage/leftovers/clean/cancel`), `worktreeIds`,
+  `brokenWorktreeIds` (optional, defaults to `[]`), and `folderIds` and
+  answers `removed` (ids), `kept` (`id`, `reason`: `claimed`, `in_use`,
+  `kept_dirty`, `not_found`, `unsafe` or `error`), and `cancelled` (boolean,
+  default `false`); one item failing is kept with `error` and never stops
+  the others, and an id no path can hold (a NUL byte, say) is kept as
+  `unsafe`. When the call fails as a whole, what it removed before is still
+  answered in `removed`. Every check runs again at removal time. A worktree
+  sent in `worktreeIds` is kept while a session folder its claim names is on
+  disk, or while its claim names no session and is younger than 10 minutes;
+  then it goes through the plain snapshotted worktree removal: kept while a
+  live process holds it or it is being created, and kept as `error` if its
+  checkout is broken so `worktreeIds` never deletes without a git snapshot.
+  When it has uncommitted changes, untracked files or commits since it was
+  created, they are saved before its folder goes as one commit, on top of
+  its HEAD, at `refs/vibe/reaped/<name>-<sha>` (`<sha>` the first 12 hex
+  digits of that commit), so committed but unpushed work stays reachable
+  from that ref even though the branch Vibe created is deleted; ignored
+  files, and commits no longer reachable from HEAD, are not saved. A later
+  removal of a worktree with the same name gets a ref of its own; a snapshot
+  an older Vibe saved keeps its plain `refs/vibe/reaped/<name>`. A broken
+  managed worktree sent explicitly in `brokenWorktreeIds` (missing `.git`,
+  corrupt/dangling `gitdir`, or broken admin dir) whose sessions are all
+  deleted or archived and that has no live holders is moved to `.trash` and
+  deleted as-is without a git snapshot (keeping its branch and removing only
+  its own admin entry under `<common_dir>/worktrees/` when its source repo
+  is trusted); a broken worktree of an active session is kept `claimed`, and
+  a healthy worktree sent in `brokenWorktreeIds` clears any stale broken
+  mark and falls back to snapshotted removal when no session folder remains
+  on disk (or is kept `claimed` when an archived session folder still
+  exists). Nothing else records the removal. A folder must be a real folder
+  directly in a bucket, strictly inside the worktrees root (no symlink),
+  with no claim, no `.git`, no saved session working in it (kept `claimed`;
+  an open one is `in_use`), and nothing in it, folder or file, at any depth,
+  changed in the last 10 minutes (writes through a memory mapping that have
+  not updated a file's time yet are not seen). That freshness check walks
+  the full tree in chunks on the background worker process (so it does not
+  hold the app server's GIL) with no time or entry limit, and when the first
+  walk takes longer than 2 seconds it runs a warm-cache verification walk
+  before moving the folder (using the first walk's cutoff) so writes into
+  already-visited subtrees during a slow walk are caught; the remaining
+  blind window is the duration of the final walk. While running, the server
+  streams throttled `storage/leftovers/clean/progress` notifications
+  (`operationId`, `phase`: `"checking" | "removing" | "finishing"`,
+  `itemIndex`, `itemCount`, `itemId`, `entriesChecked`, `removedCount`,
+  `keptCount`) to the requesting connection, including sessionless catalogue
+  connections. If the requesting connection detaches or closes, its active
+  and queued cleanups are cancelled. A removal starts a refresh.
+- `storage/leftovers/clean/cancel` takes required `operationId` (matching
+  an active or queued cleanup started by that connection) and answers
+  `cancelled` (boolean). Cancelling a queued cleanup prevents it from
+  starting and returns `cancelled: true` immediately; cancelling an active
+  cleanup mid-walk or between items stops before removing further items,
+  empties `.trash` for any items already moved, and returns `cancelled: true`
+  with what was removed and kept so far.
 - `storage/usage/refresh` takes `maxAgeMs`, `full` and `waitForSessionIds`, all
   optional, and answers `started`, or `started: false` with `reason`
   `fresh`, `already_running` or `running_elsewhere`. A plain refresh while
@@ -2395,7 +2588,7 @@ Requests that any connection may send for a session it does not hold:
 - reads: `events/read`, `session/read`, `session/list`, `session/history/get`,
   `session/history/list`, `session/log/read`,
   `session/turns/list`, `session/turn/queue/read`, `session/context/read`,
-  `session/subagents/read`, `session/subagents/wait`, `session/rewind/read`,
+  `session/scratchpad/read`, `session/subagents/read`, `session/subagents/wait`, `session/rewind/read`,
   `session/leftTurns/read`, `session/turnsInFlight/read`,
   `session/backgroundProcess/output`, `session/rememberedApprovals/list`,
   `session/ready/read`, `session/ready/wait`, `session/states/subscribe`,
@@ -2412,7 +2605,7 @@ Everything else is a write. That includes:
 - session state: `goal/set`, `goal/clear`, `session/compact`, `session/rewind`,
   `session/history/clear`, `session/move`, `session/relocate`,
   `session/settings/update`, `session/agent/update`,
-  `session/approvalPolicy/update`;
+  `session/approvalPolicy/update`, `session/clientLoss/update`;
 - processes: `session/shellCommand`, `session/subagents/interrupt`,
   `session/backgroundProcess/stop`;
 - interrupts and stops: `session/leftTurns/interrupt`,
@@ -2448,9 +2641,8 @@ access checks: they are processes of the same user.
 
 On the shared server, a message from one session to another (`send_to_session`,
 or the reports of a session another session started) is a write to the target
-session, and is refused in this milestone. Background sessions and scheduled
-tasks as sub-sessions (VIBE-6438, VIBE-6468) decide when one session may write
-to another.
+session, and is refused. Take-over and scheduled tasks as sub-sessions
+(VIBE-6438, VIBE-6468) decide when one session may write to another.
 
 The shared server takes no write from another app-server process through the
 loopback registry. Another process's `session/pendingCallback/answer` for a
@@ -2471,40 +2663,164 @@ only turns of sessions the calling connection holds. They answer every other
 turn that `session/turnsInFlight/read` lists (another connection's on this
 server, or another process's) with outcome `running_elsewhere`.
 
-In this milestone the shared server resumes no left turn (it lends no channel
-to one, its own or another process's), reopens no session to run a due
-scheduled loop, and parks no CLI session. A loop of a session a connection
-holds runs as before. So the shared server runs no turn without a holder, and `session/leftTurns/interrupt` has none of its own to
-interrupt. A turn a CLI left running stays saved and continues with
-`vibe --resume`, as today. Background sessions (VIBE-6433, VIBE-6437) decide
-when the shared server runs turns with no holder, and who may interrupt them;
-scheduled tasks as sub-sessions (VIBE-6468) decide when it reopens scheduled
-loops.
+The shared server resumes no left turn (it lends no channel to one, its own or
+another process's) and reopens no session to run a due scheduled loop. A loop
+of a session a connection holds runs as before. The only turns it runs without
+a holder are those of [background sessions](#background-sessions), and
+`session/leftTurns/interrupt` has none of its own to interrupt. Scheduled tasks
+as sub-sessions (VIBE-6468) decide when it reopens scheduled loops.
 
 On the shared server, a write to a session that **no connection holds but that
-is still open in the server** (parked, or running a left turn) is refused with
-`conflict` and `data.reason: "no_holder"`. This includes
-`session/pendingCallback/answer`. Attaching to such a session is a take-over.
-Take-over will need a connection that passed the access checks and a user
-action in that client, and it is not offered yet:
-- VIBE-6438 owns take-over;
-- VIBE-6433 and VIBE-6437 own background sessions, which are what creates
-  sessions with no holder.
-
-Until those tickets ship, CLI sessions are never parked (see
-[Lifetime](#lifetime)). Opening a session that no server has open is not a
-take-over.
+is still open in the server** (a background session) is refused with
+`conflict`, `data.reason: "no_holder"` and `data.sessionId`. This includes
+`session/pendingCallback/answer`, `session/fork`, and `session/continue` when
+the session it picks is a background session. The one exception is taking a
+background session back with `session/resume` (see
+[Background sessions](#background-sessions)). Any other
+take-over, such as watching a background session from a second client or
+answering its callbacks without taking it back, is not offered yet (VIBE-6438).
+Opening a session that no server has open is not a take-over.
 
 Desktop's multiplexed processes keep their current behavior: one channel may
 answer the pending callbacks of a session another channel holds. The rule
 applies on the shared server.
 
-The hold ends when the holder closes its connection or its process dies.
+The hold ends when the holder closes its connection or its process dies. The
+session then stops, or runs on as a background session, as its connection's
+switch says (see [Background sessions](#background-sessions)).
 
 `initialize` reserves an optional `holdToken` (string), which the shared server
 ignores for now. A later version may let a client that reconnects present the
 token of its previous connection to reclaim its sessions without a take-over
 (remote track). Clients do not send it yet.
+
+### Background sessions
+
+On the shared server, a CLI session may run on after its connection ends: it is
+then a **background session**, parked with no holder as a session whose
+channel closed in a multiplexed process (see
+[Reconnect, shutdown and security](#reconnect-shutdown-and-security)), and its
+lease stays the server's, with no `client` label. A private server is
+unchanged: its sessions stop with it. CLI connections declare no
+`platformCredentials`, so they neither lend nor borrow a sign-in: a closed
+connection keeps its credential selection for the session it parked, and the
+background turn goes on with it.
+
+Taking back a live session does not require a saved copy. Once the session
+stops, only a saved session can be reopened. With `session_logging.enabled`
+set to `false`, reopening it with `session/resume` fails with `not_found`.
+
+**The keep-running switch.** Each connection has one switch, set with
+`session/clientLoss/update` `{sessionId, keepRunning: boolean}`, answered `{}`.
+It says what the server does with the session the connection holds when the
+connection ends without `session/stop`:
+
+- `keepRunning: false`, the default of every connection: the server stops the
+  session as `session/stop` does. In a saved session, `session/resume`
+  continues the stopped turn.
+- `keepRunning: true`: a session with turn work (a running or settling turn,
+  or a queued prompt that can run), a manual compaction or turn-end actions
+  runs on as a background session. A paused queue or scheduled loops alone
+  do not keep an idle session open. As with `false`, the server stops it.
+  A session on the target runtime (`experimental_target_runtime`) is
+  never kept running either: the server cannot tell from memory whether it
+  waits for the user, so it stops it as with `false`.
+
+It is a write: `sessionId` must name the session the connection holds.
+Otherwise it fails, with existing errors:
+
+- on a connection that holds no session yet: `conflict` ("Start, resume, or
+  continue a session before using this method");
+- for a session another connection holds: `conflict` with
+  `held_by_another_connection`;
+- for a background session: `conflict` with `no_holder`;
+- for any other session id (one the connection does not hold and that is not
+  a background session): `not_found`.
+
+The last value set wins, and it stays set when the connection opens another
+session. The server reads it only
+when the connection ends, however it ends: a client that quits and closes its
+connection without `session/stop`, a crash, a closed terminal, SIGHUP, a closed
+Windows console. Nothing has to run in the client as it goes. `session/stop`
+never keeps a session running, whatever the switch says. Other app servers
+accept the request and ignore it.
+
+On the shared server, the CLI sends `session/stop` only when its session is to
+stop. With the switch on, it closes its connection without `session/stop` while
+a turn runs or the queue has prompts and is not paused, even on a signal.
+An idle session, one waiting for the user, or one only compacting gets
+`session/stop` and the usual exit. The CLI sets the switch when it
+opens a session, from the user setting `running_sessions_on_exit` (`keep` sets
+`true`; `ask`, the default, and `stop` set `false`). At quit it reads that
+setting again and sets the switch from it, or from the user's answer to its quit
+question, and waits for the `{}` before it closes the connection. When the
+session waits for the user at quit, the CLI neither keeps it running nor offers
+to (it would be stopped at once): it stops it as before.
+
+**Waiting for the user.** No connection can answer a background session's
+approval or question (`no_holder`). So when a turn of a background session, or
+of one of its subagents, waits for the user (a tool approval or a question),
+whether it already waited when the connection ended or starts to wait later,
+the server stops the session as `session/stop` does. With session logging
+enabled, the turn stays saved as running with its approval or question open.
+The next `session/resume` continues the turn and asks again (see
+[Reconnect, shutdown and security](#reconnect-shutdown-and-security)).
+As with any stop, the server discards [queued prompts](#accepted-turn-queue),
+even with `keepRunning: true`.
+
+**Taking it back.** A `session/resume` of a background session, from a
+connection that passed the access checks, attaches to it as a resume does in a
+multiplexed process: the connection becomes its holder. The server sends
+`turn/started` again only if a turn is still running when the connection
+attaches. Only the resume's `historyLimit`,
+`interruptLeftTurn` (which ends the running turn as interrupted) and the
+workspace roots of its `agentConfig` (which widen the folders the session may
+use) apply; the session keeps the client tools, plugins, environment and folder
+it runs with until it stops. A connection that declares other client tools
+still takes it back: a client tool it did not declare fails as a tool error
+when called. The resume fails with `conflict`:
+
+- when the connection reported another `account` than the one that left the
+  session;
+- when another connection took it back first: that one is now its holder, and
+  the resume gets `held_by_another_connection`;
+- when the connection holds a session that is busy (a turn, a compaction or
+  turn-end actions).
+
+A connection that holds an idle session first checks that the background
+session can be attached, then lets go of its own session as a resume that
+replaces it does (it is stopped), then attaches. If the attach fails after
+that, the connection holds no session. A failed take-back leaves the session in
+the background.
+
+A `session/resume` with `viewing: true` does not take it back: it is refused
+with `no_holder`. Nor does `session/continue`: when the session it picks is a
+background session, it is refused with `no_holder`. On the shared server,
+`no_holder` carries `data.sessionId`, the background session's id, and the CLI
+turns a refused `vibe --continue` into the hint that the session runs in the
+background, with `vibe --resume <id>`. The CLI sends a take-back resume only on
+a user action: `vibe --resume <id>`, or opening the session in the Sessions
+page. A client interrupts a background turn by taking the session back first,
+since `session/turnsInFlight/interrupt` reaches only turns of sessions the
+calling connection holds.
+
+After an update, the updated `vibe` cannot take back a session that still runs
+on the old server: its resume, on the new server, fails as for any session
+another process has open, with `conflict`, `data.harnessCode` `session_busy`
+and, when known, the holder's process in `data.details.process_id`, until that
+turn ends. Once the old server stops the session, `vibe --resume <id>` can
+reopen it if it was saved.
+
+**Lifetime.** A background turn keeps the server up, and the server stops about
+its 5 s grace after the last one ends with no client connected (see
+[Lifetime](#lifetime)). A background session's manual compaction or turn-end
+actions do not keep it up: an idle stop stops them, as `session/stop` would.
+
+Not decided here: watching a background session live from a second client, and
+answering its callbacks without taking it back (VIBE-6438); forking a session
+that runs (VIBE-6788), which will amend this rule. Background turns run with
+the environment and folder of the client that left them, and sessions with no
+holder are in the scope of the security review of VIBE-6440.
 
 ### Connection environment
 
@@ -2559,17 +2875,33 @@ used throughout: the server's tools are discovered and cached under it, a
 process pooled for other sessions is shared only if it started from it, and it
 is what starts. Sessions whose `PATH`s find different programs for the same
 config each list and run their own, and a session never lists the tools of a
-bare command its `PATH` cannot start. A command written as a path (`./mcp.sh`,
-`/opt/bin/mcp`) is not looked up and is cached by its text. A bare command that
-`PATH` does not find is not started: the server is unavailable, and its error
-in `mcp/read` (and the message of a call to one of its tools) says the command
-"was not found on the session PATH"; one that `PATH` finds but that cannot run
-says it "was found on the session PATH at '<path>', but it cannot run". Such a
-server stays unavailable until the configuration is applied again (a new
-session, a config reload or an `/mcp` refresh): installing the program changes
-nothing before that. One exception remains: Vibe's own `git` (worktrees, fetch,
-the status in the system prompt) is the one the server process finds on its own
-`PATH`.
+bare command its `PATH` cannot start. A command written as a relative path
+(`./mcp.sh`, `bin/mcp`) is not looked up on `PATH`: it names a file under the
+server's working folder (its config's `cwd`, else the session's, else the
+server process's), and that file's absolute path is used the same way, so
+sessions in different folders each list and run their own. On Windows its
+`.cmd`, `.bat` and `.exe` forms count, and its `.ps1` form when `PATHEXT` lists
+it, as for a bare command. A command written
+as an absolute path (`/opt/bin/mcp`) is used as written and cached by its text.
+A bare command that `PATH` does not find is not started: the server is
+unavailable, and its error in `mcp/read` (and the message of a call to one of
+its tools) says the command "was not found on the session PATH"; one that
+`PATH` finds but that cannot run says it "was found on the session PATH at
+'<path>', but it cannot run"; a relative path that names no file says the
+command "was not found in its working folder '<folder>'". Such a server stays
+unavailable until the configuration is applied again (a new session, a config
+reload or an `/mcp` refresh): installing the program changes nothing before
+that. Vibe's own `git` (worktrees, fetch, the status in the
+system prompt) and the `ssh` a fetch runs are looked up the same way, with two
+more rules: a binary inside the work folder (the folder Vibe runs that git
+for, such as the session's folder or a worktree; not a repository root git finds
+above it) or inside the folder the client was started in is skipped, and a
+process-level `GIT_PYTHON_GIT_EXECUTABLE`
+(an absolute path) wins for every session; a client's own value is ignored. A
+session whose `PATH` finds no git gets the error a server started from that
+terminal would give, never the server's git; on Windows, Git for Windows'
+standard install folders are still searched last. The git found is kept until
+its file is gone, then looked up again.
 
 A subprocess gets the session environment only. A provider key that setup holds
 in memory, or that `$VIBE_HOME/.env` or the keyring stores, never reaches a
@@ -2596,8 +2928,9 @@ the only exception.
 
 The values are kept in memory with the session and never persisted.
 Process-wide background tasks (catalog refreshes, sweeps) run with no session
-environment. Whether attaching to or resuming a running session replaces its
-stored environment is decided with background sessions (VIBE-6433, VIBE-6438).
+environment. Taking back a [background session](#background-sessions) keeps
+the environment it runs with until it stops. Whether watching a running
+session from another client changes it is decided with VIBE-6438.
 
 A connection that sends `environment` never gets a session on the target
 runtime (`experimental_target_runtime`) until that runtime supports a
@@ -2661,10 +2994,11 @@ process-wide settings below:
 - every non-`VIBE_*` variable, such as `PATH`, `HOME` and the proxy and TLS
   variables.
 
-Of the `VIBE_CLI_OIDC_*` variables, only `VIBE_CLI_OIDC_MIGRATION_ENABLED` and
-`VIBE_CLI_OIDC_MIGRATION_INCLUDE_PAYG` are read per client: the OIDC
-soft-migration offer reads them, `VIBE_AUTH_MECHANISM`, and the CI variables
-(`CI`, `GITHUB_ACTIONS`, ...), from the calling connection's `environment.vars`.
+Of the `VIBE_CLI_OIDC_*` variables, only `VIBE_CLI_OIDC_MIGRATION_MODE`,
+`VIBE_CLI_OIDC_MIGRATION_ENABLED` and `VIBE_CLI_OIDC_MIGRATION_INCLUDE_PAYG`
+are read per client: the OIDC migration offer reads them,
+`VIBE_AUTH_MECHANISM`, and the CI variables (`CI`, `GITHUB_ACTIONS`, ...), from
+the calling connection's `environment.vars`.
 Every other one is process-wide and comes from the process that started the
 server: `VIBE_CLI_OIDC_ENABLED` and the OIDC configuration
 (`VIBE_CLI_OIDC_ISSUER`, `_CLIENT_ID`, `_REDIRECT_URI`, `_AUDIENCE`, `_SCOPE`,
@@ -2708,7 +3042,9 @@ while the connection is open.
 
 - The server counts open `connect` connections.
 - It stops when there are none and no session runs a turn, after a 5 s grace
-  that a new connection cancels.
+  that a new connection cancels. A [background session](#background-sessions)'s
+  turn counts: while one runs the server stays up, and it stops about 5 s after
+  the last one ends with no client connected.
 - When the grace ends, it first removes its socket path, so that no new client
   can reach it, then accepts the connections already queued on its listener. If
   one of them is a `connect`, the server cancels the stop, binds its socket
@@ -2722,8 +3058,20 @@ while the connection is open.
 - While draining (after an idle stop, `vibe stop`, SIGTERM, a changed install,
   or a lost socket or lock file), it stops taking connections, closes the
   queued ones without serving them (their clients start a new server), removes
-  its endpoint if it is still its own, then stops each session as
-  `session/stop` does, then releases its lock.
+  its endpoint if it is still its own, sends `server/closing` to each
+  connected client, ends their connections, then stops each session, background
+  sessions included, as `session/stop` does, then releases its lock.
+- `server/closing` `{reason}` is a notification the shared server sends once to
+  each connected client, after it stops taking connections and before it ends
+  that client's connection. `reason` is why it stops. A client sees today `stop`
+  (hello `stop`, as `vibe stop` sends) or `signal` (SIGTERM, as at logout);
+  every other drain waits until no client is connected. Values may be added; a
+  client shows one it does not know as a stop of the server. A client that got
+  it treats the end of the stream that follows as the server's stop, not as a
+  crash. It shows `vibe --resume <id>` only for a saved session. The server
+  sends `server/closing` on a best-effort basis (a connection whose notifications
+  are paused, see below, does not get it), so a client still handles an end of
+  stream without it as before.
 - Until the server runs from its own per-version install (VIBE-6432), it checks
   every 30 s whether its install's `dist-info` changed (an update replaced its
   files). If so, it removes its endpoint and stops taking connections, keeps
@@ -2731,15 +3079,21 @@ while the connection is open.
   clients of the updated build use a new key. The CLI's updater neither stops
   the old server nor waits for it. A client of the old build that loses its
   connection after that cannot connect again (the old server takes no new
-  connections, and a new one is of another build); the user resumes its
-  session with `vibe --resume` from the updated `vibe`.
+  connections, and a new one is of another build); the user can reopen a
+  saved session with `vibe --resume` from the updated `vibe`. A
+  [background session](#background-sessions) still running on the old server
+  cannot be taken back from the updated `vibe` until its turn ends (the resume
+  fails with `conflict`, `data.harnessCode` `session_busy`, as for a session
+  another process has open).
 - Not yet in place (a sub-issue of VIBE-6432): once its endpoint is published,
   the server imports in the background the modules it otherwise loads on
   first use, without delaying its start, so that an update replacing its
   files later breaks fewer of them.
-- A client that disconnects without `session/stop` (crash, closed terminal) has
-  its session stopped as `session/stop` would. The turn stays saved as running
-  and `session/resume` continues it.
+- A client that disconnects without `session/stop` (a quit, a crash, a closed
+  terminal) has its session handled by its connection's keep-running switch
+  (see [Background sessions](#background-sessions)). By default it is stopped
+  as `session/stop` would. For a saved session, `session/resume` continues
+  the stopped turn.
 - A client that stops reading (suspended with Ctrl-Z, frozen) is not
   disconnected and keeps its sessions:
   - responses and requests from the server (such as `callback/call`) are never
@@ -2842,13 +3196,13 @@ kept until closed by the client otherwise). Once archived, by the user, another
 session or itself, either release waits only `ARCHIVED_SESSION_RELEASE_GRACE_S`;
 a restore before then keeps it.
 
-In a multiplexed process (`--multiplex`), closing a channel whose session still
-has turn work (a turn running, waiting on a callback, queued or settling) does
-not stop the session: it keeps running with no channel, and its lease stays
-held. A `session/resume` of it on any channel of the process attaches to the
-running session, with `turn/started` and its open callbacks sent again, as for
-any resume. A session with no channel stops once its turn work ends, and when
-the process exits. Meanwhile its model calls use the sign-in of another channel
+In a multiplexed process (`--multiplex`), a session keeps running after its
+channel closes if a turn is running, waiting on a callback or settling, or a
+queued prompt can run. Its lease stays held. A `session/resume` on any channel
+of the process attaches to the session. If a turn is still running, the server
+sends `turn/started` and its open callbacks again, as for any resume. A session
+with no channel stops when its turn work ends or the process exits.
+Meanwhile its model calls use the sign-in of another channel
 of the same account (`initialize.account`), an ID token only when it names the
 account's organization and the user the session first ran as; with none, a call
 waits for one, then fails the turn with `credential_unavailable`. A client tool
@@ -2857,12 +3211,17 @@ call (`tools/call`) in flight when the channel closes fails with
 again, since the client may already have run it; callbacks stay open for the
 next channel. An idle session still stops when its channel closes. The close
 acknowledgement of a channel whose session runs on therefore does not mean its
-lease is free. A resume that attaches it applies only its `historyLimit` and
-`interruptLeftTurn` (which ends the running turn as interrupted); it fails with
-`conflict` on a channel that already has a session, that reported another
-`account`, or that declared other client tools or client requests
-(`capabilities.clientTools`, `agentPlugins`, `clientToolDefinitions`) than the
-one that started it.
+lease is free. A resume that attaches it applies only its `historyLimit`,
+`interruptLeftTurn` (which ends the running turn as interrupted) and the
+workspace roots of its `agentConfig` (which widen the folders the session may
+use); the session keeps the client tools and plugins it opened with until it
+closes, and a client tool the attaching channel did not declare fails as a
+tool error when called. It fails with `conflict` on a channel that already has
+a session, or that reported another `account`. A session kept open only for
+its scheduled loops, between their turns, is closed instead when the channel
+declares other client tools or client requests (`capabilities.clientTools`,
+`agentPlugins`, `clientToolDefinitions`), and the resume opens it from its
+store.
 
 A client that sends `initialize.capabilities.resumeLeftTurns: true` with an
 `account` has the server carry on, by itself, the turns that owner (its
@@ -2994,9 +3353,10 @@ gets `no_account`, and the sessions its entrypoint's clients run with no
 account: no one resumes those, so a quit would lose them.
 
 `session/stop` does not end a running turn, and neither does closing the
-channel, losing the client or the app server exiting. The turn stops where it
-is and stays saved as running, as a crash leaves it, and the next
-`session/resume` continues it, and the client receives `turn/started` for it:
+channel, losing the client or the app server exiting. When the session stops
+with session logging enabled, the turn stays saved as running, as a crash
+leaves it. The next `session/resume` continues it, and the client receives
+`turn/started` for it:
 
 - A model call the stop cut is sent again. Under a completion budget it is
   admitted like a new call, so a spent budget ends the turn with `token_limit`.
