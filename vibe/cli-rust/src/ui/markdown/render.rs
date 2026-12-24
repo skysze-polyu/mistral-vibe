@@ -4,6 +4,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
+use super::list_markers::markers;
 use super::text::{cell_width, pad, pad_line, wrap_chars_folded};
 use super::{Block, Frame, Item, Out, Profile, Sc};
 use crate::selection::Fold;
@@ -38,8 +39,19 @@ pub(super) fn render_block(b: &Block, width: u16, frame: Frame, out: &mut Out) {
         }
         Block::Code(lang, lines) => render_code(lang, lines, width, frame, out),
         Block::List { start, items } => render_list(*start, items, (0, 0), width, frame, out),
-        Block::Table { headers, rows } => {
-            super::table::render_table(headers, rows, frame.body(width), frame.pad, out);
+        Block::Table {
+            alignments,
+            headers,
+            rows,
+        } => {
+            super::table::render_table(
+                headers,
+                rows,
+                alignments,
+                frame.body(width),
+                frame.pad,
+                out,
+            );
             out.table += 1;
         }
         Block::Quote(inline) => render_quote(inline, 0, width, frame, out),
@@ -97,9 +109,10 @@ fn render_code(lang: &str, lines: &[Vec<Span<'static>>], width: u16, frame: Fram
         out.lines.push(pad_line(row, frame.pad));
     }
     let hang = (frame.pad + indent) as u16;
-    for line in lines {
+    for (index, line) in lines.iter().enumerate() {
+        let next = (index > 0).then(|| Fold::block(hang));
         if line.iter().all(|span| span.content.trim().is_empty()) {
-            out.lines.push(Line::default());
+            out.lines.push_folded(Line::default(), next);
             continue;
         }
         for (row, gap) in styled_text::wrap_hard_folded(line, wrap) {
@@ -119,7 +132,7 @@ fn render_code(lang: &str, lines: &[Vec<Span<'static>>], width: u16, frame: Fram
                 wash(&mut spans, content.saturating_sub(used));
             }
             out.lines
-                .push_folded(pad_line(spans, frame.pad), Fold::hung(gap, hang));
+                .push_folded(pad_line(spans, frame.pad), Fold::hung(gap, hang).or(next));
         }
     }
     if widget {
@@ -155,14 +168,16 @@ fn boxed_code(
     let inner = content.saturating_sub(4);
     let hang = (frame.pad + 2) as u16;
     out.lines.push(rule('┌', &fence_label(lang, content), '┐'));
-    for line in lines {
+    for (index, line) in lines.iter().enumerate() {
+        let next = (index > 0).then(|| Fold::block(hang));
         if line.iter().all(|span| span.content.trim().is_empty()) {
-            out.lines.push(Line::from(vec![
+            let rails = Line::from(vec![
                 pad(frame.pad),
                 Span::styled("│", border),
                 Span::raw(" ".repeat(inner + 2)),
                 Span::styled("│", border),
-            ]));
+            ]);
+            out.lines.push_folded(rails, next);
             continue;
         }
         for (row, gap) in styled_text::wrap_hard_folded(line, inner) {
@@ -175,7 +190,7 @@ fn boxed_code(
             spans.push(pad(inner.saturating_sub(used)));
             spans.push(Span::styled(" │", border));
             out.lines
-                .push_folded(Line::from(spans), Fold::hung(gap, hang));
+                .push_folded(Line::from(spans), Fold::hung(gap, hang).or(next));
         }
     }
     out.lines.push(rule('└', "", '┘'));
@@ -201,11 +216,11 @@ fn render_list(
 ) {
     let (depth, indent) = nesting;
     let marker_color = match frame.profile {
-        Profile::Assistant => theme::foreground(),
+        Profile::Assistant => theme::md_list_marker(),
         Profile::Widget => theme::md_widget_marker(),
     };
     let fg = Style::default().fg(marker_color);
-    for (marker, item) in markers(start, items.len(), depth).iter().zip(items) {
+    for (marker, item) in markers(start, items, depth).into_iter().zip(items) {
         let marker_len = marker.width();
         let avail = frame.body(width).saturating_sub(indent + marker_len);
         push_wrapped(out, &item.inline, avail, |i, _| {
@@ -298,21 +313,4 @@ fn render_quote(inline: &[Sc], indent: usize, width: u16, frame: Frame, out: &mu
             Span::raw(" "),
         ]
     });
-}
-
-/// The per-item marker column: bullets cycle by depth, ordered items are `n. `.
-fn markers(start: Option<u64>, count: usize, depth: usize) -> Vec<String> {
-    const BULLETS: [&str; 5] = ["• ", "▪ ", "‣ ", "⭑ ", "◦ "];
-    let Some(start) = start else {
-        return vec![BULLETS[depth % BULLETS.len()].to_string(); count];
-    };
-    let nums: Vec<u64> = (0..count as u64).map(|i| start + i).collect();
-    let symbol_size = nums
-        .iter()
-        .map(|n| format!("{n}. ").len())
-        .max()
-        .unwrap_or(0);
-    nums.iter()
-        .map(|n| format!("{:>width$}", format!("{n}. "), width = symbol_size + 1))
-        .collect()
 }

@@ -173,7 +173,7 @@ pub fn spans(app: &App, buf: &Buffer, chat: Rect) -> Vec<RowSpan> {
     let (chrome, row_chrome, raw) = transcript_chrome(app, selection.owner);
     let spans = resolve(
         Flow {
-            selection: (selection.anchor, selection.head),
+            selection: selection.endpoints(),
             origin,
             end_exclusive: region.end_exclusive,
             chrome,
@@ -222,14 +222,14 @@ pub fn spans(app: &App, buf: &Buffer, chat: Rect) -> Vec<RowSpan> {
 pub fn extract_document(app: &App) -> Option<String> {
     let selection = app.selection.region.as_ref()?;
     if let Some(table_cell) = &selection.table_cell {
-        return Some(table_cell.selected_text(app.selection.granularity));
+        return Some(table_cell.selected_text(&app.view.table_hitmap, app.selection.granularity));
     }
     let region = get(app, selection.owner);
     if selection.owner == RegionId::Main && app.trust.details.is_some() {
         let document = crate::ui::trust_folders_selection::selection_slice(app)?;
         let spans = resolve(
             Flow {
-                selection: (selection.anchor, selection.head),
+                selection: selection.endpoints(),
                 origin: 0,
                 end_exclusive: region.end_exclusive,
                 chrome: false,
@@ -245,12 +245,13 @@ pub fn extract_document(app: &App) -> Option<String> {
     }
     if selection.scroll_target == ScrollTarget::Output {
         // Only the selected rows are painted, the first at y zero.
-        let rows = [selection.anchor.1, selection.head.1].map(|row| row.max(0) as usize);
+        let (start, end) = selection.endpoints();
+        let rows = [start.1, end.1].map(|row| row.max(0) as usize);
         let (first, last) = (rows[0].min(rows[1]), rows[0].max(rows[1]));
         let area = region.scroll_area;
         let (buffer, folds) = crate::ui::task_output::selection_document(app, area, first, last)?;
         let flow = Flow {
-            selection: (selection.anchor, selection.head),
+            selection: selection.endpoints(),
             origin: -i32::try_from(first).ok()?,
             end_exclusive: region.end_exclusive,
             chrome: false,
@@ -266,7 +267,7 @@ pub fn extract_document(app: &App) -> Option<String> {
     let document = crate::ui::transcript::selection_slice(app)?;
     let mut spans = resolve(
         Flow {
-            selection: (selection.anchor, selection.head),
+            selection: selection.endpoints(),
             origin: 0,
             end_exclusive: region.end_exclusive,
             chrome: true,

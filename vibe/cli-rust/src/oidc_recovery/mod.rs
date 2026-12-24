@@ -1,6 +1,7 @@
 //! Interactive TUI 401 -> OIDC sign-in recovery prompt for eligible CLI sessions.
 
 mod flow;
+mod outcome;
 
 use std::io::IsTerminal;
 use std::sync::Arc;
@@ -18,17 +19,19 @@ use crate::setup::auth::oidc::OidcCancel;
 use crate::setup::auth::sign_in_flow::{OidcFallbackReason, SignInEvent};
 use crate::telemetry;
 
-pub use flow::apply_event;
+pub use flow::{apply_event, start_manual_login};
+pub use outcome::{dismiss, dismiss_for_paste, dismiss_for_typing};
 
 /// Brief grace period after opening during which Enter, Esc, arrows, and clicks are ignored.
 pub const INPUT_GUARD: Duration = Duration::from_millis(400);
 
-/// Server-classified reason for offering 401 -> OIDC sign-in recovery.
+/// Server-classified reason for offering 401 -> OIDC sign-in recovery, or manual `/login`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RecoveryReason {
     #[default]
     StoredApiKey,
     ExpiredSignIn,
+    ManualLogin,
 }
 
 impl RecoveryReason {
@@ -46,7 +49,13 @@ impl RecoveryReason {
         match self {
             Self::StoredApiKey => "stored_api_key",
             Self::ExpiredSignIn => "expired_sign_in",
+            Self::ManualLogin => "manual_login",
         }
+    }
+
+    /// Whether the flow was started directly by the user via `/login`.
+    pub fn is_manual_login(self) -> bool {
+        matches!(self, Self::ManualLogin)
     }
 }
 
@@ -54,7 +63,7 @@ impl RecoveryReason {
 pub fn choice_count(reason: RecoveryReason) -> usize {
     match reason {
         RecoveryReason::StoredApiKey => 2,
-        RecoveryReason::ExpiredSignIn => 1,
+        RecoveryReason::ExpiredSignIn | RecoveryReason::ManualLogin => 1,
     }
 }
 
@@ -68,6 +77,7 @@ pub struct Event {
 #[derive(Default)]
 pub struct SignInView {
     pub is_device_flow: bool,
+    pub finishing: bool,
     pub sign_in_url: Option<String>,
     pub verification_uri: Option<String>,
     pub verification_uri_complete: Option<String>,
@@ -94,6 +104,8 @@ pub struct OidcRecoveryApp {
     pub generation: u64,
     pub cancel: Option<OidcCancel>,
     pub offered_from_account: bool,
+    pub opened_from_account: bool,
+    pub retry_message: Option<String>,
 }
 
 /// Whether `now` is still within the post-open input guard window.
@@ -117,15 +129,18 @@ pub fn recovery_reason_from_turn(turn: &PublicTurn) -> Option<RecoveryReason> {
         .and_then(RecoveryReason::from_wire)
 }
 
-/// Extract a recovery reason from an unauthorized `account/read`, if marked eligible.
+/// Extract a recovery reason from an eligible `account/read` payload.
 pub fn recovery_reason_from_account(account: &Value) -> Option<RecoveryReason> {
-    if account.get("status").and_then(Value::as_str) != Some("unauthorized") {
-        return None;
-    }
-    account
+    let status = account.get("status").and_then(Value::as_str)?;
+    let reason = account
         .get("oidcRecovery")
         .and_then(Value::as_str)
-        .and_then(RecoveryReason::from_wire)
+        .and_then(RecoveryReason::from_wire)?;
+    match (status, reason) {
+        ("unauthorized", _) => Some(reason),
+        ("unavailable" | "missing_key", RecoveryReason::ExpiredSignIn) => Some(reason),
+        _ => None,
+    }
 }
 
 /// Whether the recovery prompt may open right now on this surface.
@@ -166,6 +181,7 @@ pub fn maybe_open_from_account_with_tty(app: &mut App, account: &Value, is_termi
     };
     if open_with_tty(app, reason, is_terminal) {
         app.oidc_recovery.offered_from_account = true;
+        app.oidc_recovery.opened_from_account = true;
         return true;
     }
     false
@@ -181,42 +197,20 @@ fn open_with_tty(app: &mut App, reason: RecoveryReason, is_terminal: bool) -> bo
 
 /// Open the recovery prompt directly with `reason` (used by runtime and unit tests).
 pub fn open_with_reason(app: &mut App, reason: RecoveryReason) {
+    app.oidc_recovery.generation = app.oidc_recovery.generation.wrapping_add(1);
     app.oidc_recovery.open = true;
     app.oidc_recovery.reason = reason;
     app.oidc_recovery.phase = Phase::Prompt;
     app.oidc_recovery.list.select(0);
     app.oidc_recovery.opened_at = Some(crate::clock::now());
     app.oidc_recovery.cancel = None;
+    app.oidc_recovery.opened_from_account = false;
+    app.oidc_recovery.retry_message = None;
     telemetry::record(
         app,
         telemetry::event::OIDC_RECOVERY_PROMPT_SHOWN,
         telemetry::bmap(json!({ "reason": reason.as_wire() })),
     );
-}
-
-/// Close the prompt when the user starts typing so the key reaches the composer.
-pub fn dismiss_for_typing(app: &mut App, key: &KeyEvent) -> bool {
-    if !matches!(app.oidc_recovery.phase, Phase::Prompt) {
-        return false;
-    }
-    let printable = matches!(key.code, KeyCode::Char(c) if !c.is_control())
-        && !key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
-    if !printable {
-        return false;
-    }
-    dismiss(app);
-    true
-}
-
-/// Close the prompt when the user pastes text so it reaches the composer.
-pub fn dismiss_for_paste(app: &mut App) -> bool {
-    if !matches!(app.oidc_recovery.phase, Phase::Prompt) {
-        return false;
-    }
-    dismiss(app);
-    true
 }
 
 /// Handle a key press while `Focus::OidcRecovery` is active.
@@ -242,12 +236,20 @@ pub fn handle_key(app: &mut App, client: &Arc<Client>, key: KeyEvent) {
                 _ => {}
             }
         }
-        Phase::SigningIn(_) => match key.code {
-            KeyCode::Esc => flow::cancel_sign_in(app),
-            KeyCode::Char('c') if plain => flow::copy_active_link(app),
-            KeyCode::Enter if key.modifiers == KeyModifiers::NONE => flow::reopen_browser(app),
-            _ => {}
-        },
+        Phase::SigningIn(view) => {
+            let can_switch = view.can_switch_to_device_flow();
+            match key.code {
+                KeyCode::Esc => outcome::cancel_sign_in(app),
+                KeyCode::Char('c') if plain => outcome::copy_active_link(app),
+                KeyCode::Char('d') if plain && can_switch => {
+                    flow::switch_to_device_flow(app, client);
+                }
+                KeyCode::Enter if key.modifiers == KeyModifiers::NONE => {
+                    outcome::reopen_browser(app);
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -255,7 +257,9 @@ pub fn handle_key(app: &mut App, client: &Arc<Client>, key: KeyEvent) {
 pub fn choose(app: &mut App, client: &Arc<Client>, index: usize) {
     match index {
         0 => flow::start_sign_in(app, client),
-        1 if app.oidc_recovery.reason == RecoveryReason::StoredApiKey => enter_api_key(app),
+        1 if app.oidc_recovery.reason == RecoveryReason::StoredApiKey => {
+            outcome::enter_api_key(app);
+        }
         _ => {}
     }
 }
@@ -267,20 +271,9 @@ pub fn select(app: &mut App, client: &Arc<Client>) {
     }
 }
 
-/// Dismiss the prompt without touching local credentials.
-pub fn dismiss(app: &mut App) {
-    flow::record_outcome(app, "dismissed", None, None);
-    close(app);
-}
-
-fn enter_api_key(app: &mut App) {
-    flow::record_outcome(app, "entered_api_key", None, None);
-    close(app);
-    crate::provider_key::ask_for_mistral(app);
-}
-
 pub(super) fn close(app: &mut App) {
     app.oidc_recovery.open = false;
     app.oidc_recovery.opened_at = None;
     app.oidc_recovery.cancel = None;
+    app.oidc_recovery.retry_message = None;
 }

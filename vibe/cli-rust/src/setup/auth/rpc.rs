@@ -1,8 +1,5 @@
-//! The wizard's `setup/*` RPC calls (app-server `_setup.py`): the
-//! client's ONLY persistence channel — `status` seeds the wizard,
-//! `store-credential` saves the key, `submit-choices` lands the provider,
-//! base URLs, and theme. No local fallback exists when these are absent
-//! (ADR 0016): an old server fails the wizard with a clear error.
+//! The wizard's `setup/*` RPC calls (app-server `_setup.py`): `status` seeds the wizard,
+//! `store-credential` saves the key, and `submit-choices` persists choices (ADR 0016).
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -52,6 +49,16 @@ pub enum OidcFlow {
     Unknown,
 }
 
+impl OidcFlow {
+    pub const fn as_wire(self) -> Option<&'static str> {
+        match self {
+            Self::Browser => Some("browser"),
+            Self::Device => Some("device"),
+            Self::Unknown => None,
+        }
+    }
+}
+
 /// The wizard seed (`SetupStatusResponse`): the server's fully-resolved view.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,9 +78,9 @@ pub struct SetupStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oidc_flow: Option<OidcFlow>,
     /// Whether storing a Mistral API key via `setup/store-credential` is
-    /// permitted under the server's auth mechanism and rollout flag: absent
-    /// when the rollout flag is off or on older servers (where `oidc_enabled`
-    /// decides), `Some(true)`/`Some(false)` otherwise.
+    /// permitted under the server's auth mechanism and OIDC configuration:
+    /// absent when OIDC has no client registration or on older servers (where
+    /// `oidc_enabled` decides), `Some(true)`/`Some(false)` otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_mistral_api_key_setup: Option<bool>,
     /// The server-resolved TLS trust flag (ADR 0015): the fully-resolved
@@ -165,11 +172,8 @@ pub struct SubmitChoices {
     pub theme: Option<String>,
 }
 
-/// `setup/store-credential`'s params (`SetupStoreCredentialParams`):
-/// `provider` is a single word, the others ride the camelCase wire. `cwd`
-/// names a session's folder, so the server resolves the provider against
-/// that session's config; `None` (the wizard) uses its own and is left off
-/// the wire, since an older server's strict params reject an unknown field.
+/// `setup/store-credential` params (`SetupStoreCredentialParams`). `cwd` is omitted
+/// when `None` so older servers never reject an unknown field.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoreCredential<'a> {

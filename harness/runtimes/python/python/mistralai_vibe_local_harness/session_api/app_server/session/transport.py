@@ -79,6 +79,14 @@ repeat with the same idempotency key creates it again. Not exported from the pac
 experimental route sends it.
 """
 
+SESSION_START_NOT_ACCEPTED = "session_start_not_accepted"
+"""The wire code of the Agents API's refusal to start a Session of an agent that takes no Session
+start.
+
+The Vibe Agents API sends it as the `detail.code` of a 409, before the start claims anything. Not
+exported from the package: only an experimental feature sends it.
+"""
+
 
 class ChildSessionProcedureRefusedError(UnsupportedSessionProcedureError):
     """A client asked a subagent's session for something only its parent agent may do.
@@ -127,8 +135,8 @@ class SessionBusyError(RuntimeError):
     """The Session cannot accept the message yet and committed nothing.
 
     It also covers a temporary server-side outage where nothing was applied, for example
-    the upload storage at message admission. Each transport retries for a bounded time
-    before it raises this error. Retry the same request later.
+    the upload storage at message admission. A transport that retries a busy answer does so
+    for a bounded time first. Retry the same request later.
     """
 
 
@@ -429,6 +437,39 @@ class SessionForkRejectedError(RuntimeError):
         """A machine-readable refusal code."""
 
 
+TOOL_CALL_REFUSED: Final = "tool_call_refused"
+TOOL_CALL_NEEDS_APPROVAL: Final = "tool_call_needs_approval"
+
+type SessionToolCallRejectedCode = Annotated[
+    Literal["tool_call_refused", "tool_call_needs_approval"],
+    Field(json_schema_extra=EXPERIMENTAL),
+]
+"""Experimental: a minor release may change or remove them. Why a Session refused an app's tool
+call, before the tool ran.
+
+``tool_call_refused``: the Session has no plugin tool by that name that an app may call, or its
+permission policy denies the call. ``tool_call_needs_approval``: its permission policy would ask
+before the call, and no one approves a call outside a Turn; ask for the action in a Turn, where
+the model's own call of the tool can be approved.
+Accept codes outside this set too, and treat an unknown code as a refusal without further detail.
+"""
+
+
+class SessionToolCallRejectedError(RuntimeError):
+    """Experimental: the Session refused an app's tool call, and the tool did not run.
+
+    Args:
+        message: The refusal reason.
+        code: A machine-readable refusal code. Hosts may add codes, so treat an unknown code
+            as a refusal without further detail.
+    """
+
+    def __init__(self, message: str, *, code: SessionToolCallRejectedCode | str) -> None:
+        super().__init__(message)
+        self.code: SessionToolCallRejectedCode | str = code
+        """A machine-readable refusal code."""
+
+
 class SessionRewindPendingError(RuntimeError):
     """The Session saved the rewind, but cannot answer it yet.
 
@@ -594,6 +635,8 @@ __all__ = [
     "SessionRewindRejectedCode",
     "SessionRewindRejectedError",
     "SessionTerminatedError",
+    "SessionToolCallRejectedCode",
+    "SessionToolCallRejectedError",
     "SessionTransport",
     "SessionTurnActiveError",
     "SessionTurnConflictError",

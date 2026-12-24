@@ -252,8 +252,11 @@ reads the turn's last assistant message from history. A turn a hook skipped or
 rejected carries `skipReason` or `rejectReason` instead.
 
 A turn that fails carries a `PublicError` whose `code` names the cause.
-`usage_limit` means the provider refused the request because the account has
-no credit left (HTTP 402); retrying does not help until credit is added.
+`usage_limit` means billing refused the request (HTTP 402): a Vibe plan's
+included usage is used up, a spending limit is reached, or an API-key account
+has no credit left. Its `message` carries billing's sentence when there is one.
+Retrying does not help until the usage resets, pay-as-you-go is enabled, the
+limit is raised, or credit is added.
 
 ## Accepted turn queue
 
@@ -373,7 +376,6 @@ no files and refuses the cut (`CONFLICT`) if the conversation changed while
 the summary was written. Running background processes refuse it the same way,
 before the summary is written, unless its `stopBackgroundProcesses` is set:
 they are then stopped right before the cut, and the model hears of each stop.
-Target-runtime sessions stop none: running processes refuse their summary.
 Clear/context replacement may
 return a new session. Every such mutation returns authoritative replacement
 state. Handoffs contain old identity, replacement state, watermark and log
@@ -684,9 +686,15 @@ in `registeredClientHooks`; clients requiring hook enforcement should verify
 `registeredClientHooks` before calling `session/start` or `session/resume`
 (older servers omit the field because unknown capabilities are ignored).
 Resuming an interrupted session whose saved bindings cannot be rebound cleanly
-with newly registered client hooks fails with `conflict` unless the caller
-interrupts the left turn (`interruptLeftTurn: true`, or an exhausted turn with
-`interruptUnrecoverableLeftTurn: true`). Forking a closed session
+fails with `conflict`: on target runtime sessions without saved subagents,
+interrupting the left turn (`interruptLeftTurn: true`, or an exhausted turn with
+`interruptUnrecoverableLeftTurn: true`) allows rebinding, whereas target runtime
+sessions that already have saved subagents still fail with `conflict` even with
+`interruptLeftTurn: true` because existing subagent configs cannot be rewritten;
+on local runtime sessions with a non-empty recovery journal,
+`interruptLeftTurn: true` (or `interruptUnrecoverableLeftTurn: true` when the
+left turn is exhausted) allows a hookless client to recover, while registering
+different client hooks still fails with `conflict`. Forking a closed session
 (`session/fork`) that still has unfinished work under saved client hooks also
 fails with `conflict` even if the forking client registered the same hook
 definitions, because the closed source is not open on the connection; resume or
@@ -720,12 +728,19 @@ with an error notice (matching `hooks.toml` behavior on target sessions).
 Runtime semantics:
 
 - **Ordering**: Client hooks run after `hooks.toml` and plugin hooks in their
-  declared order. An earlier hook that denies short-circuits later hooks; a
+  declared order. On `pre_tool`, `pre_agent`, `pre_llm`, `post_llm`, and
+  `post_agent`, an earlier hook that denies short-circuits later hooks; on
+  `post_tool`, a denial replaces the tool result and subsequent `post_tool`
+  hooks still run with the replaced result (matching `hooks.toml` semantics). A
   `pre_tool` client hook sees arguments already rewritten by earlier hooks.
 - **Subagents**: Client hooks fire for subagent turns as well, with
   `parentSessionId` set to the parent session ID. On `pre_agent`, `post_agent`,
   `pre_llm`, and `post_llm`, `match` selects on the subagent's agent name
-  (main sessions also answer to the `main` alias).
+  (main sessions also answer to the `main` alias). On target runtime sessions
+  that already have saved subagents, resuming with different ordered
+  `clientHookDefinitions` bindings is rejected with `CONFLICT` before modifying
+  the root session config, because existing subagent configs cannot be
+  rewritten through the Harness Session API.
 - **Concurrency**: Parallel tool calls may send concurrent `hooks/invoke`
   requests over the same connection; clients must correlate replies by JSON-RPC
   request `id`.
@@ -746,7 +761,8 @@ Runtime semantics:
   applies its `onError` policy immediately (so a strict `onError: "block"`
   `pre_tool` hook denies all matching tool calls until the session is closed and
   reopened with matching hooks). On local runtime sessions with a non-empty
-  recovery journal, `interruptLeftTurn` / `interruptUnrecoverableLeftTurn` lets
+  recovery journal, `interruptLeftTurn: true` (or
+  `interruptUnrecoverableLeftTurn: true` when the left turn is exhausted) lets
   a hookless client recover the session, while registering different client
   hooks still refuses with `CONFLICT` so a newly registered strict hook cannot
   be silently skipped. On target runtime sessions, if a restored session ever
@@ -1441,8 +1457,9 @@ Status transitions:
   (`interrupted`), or reopened the session while it was active (`suspended`);
   or the model paused it at the user's request (`model`).
 - `blocked`: the model reported a blocker (`model`), three continuations in a
-  row called no tool (`no_progress`), three continuations in a row had only
-  failed tool calls (`tool_failures`), or a goal turn failed (`turn_failed`).
+  row ended with no answer text and no tool call (`no_progress`), three
+  continuations in a row had only failed tool calls (`tool_failures`), or a
+  goal turn failed (`turn_failed`).
   `turn_failed` also covers a goal whose next turn cannot run: its model
   requires a plan upgrade, the continuation failed to start, or the session
   was archived. The goal stops instead of waiting active with nothing to say
@@ -1450,7 +1467,11 @@ Status transitions:
 - `budget_limited`: `tokensUsed` reached `tokenBudget`, or `cost.amountUsd`
   reached `costBudgetUsd`; `reachedBudget` records which, so clients name
   the same budget as the notice. The limit is soft: the running turn is not
-  interrupted, and no new continuation starts. Usage of an unpriced model
+  interrupted, and no new continuation starts. A budget reached mid-turn
+  sends that turn a hidden note asking it to wrap up: summarize the progress,
+  name what remains, and give the user a next step. If the turn ends before
+  the note lands, the model reads it at the next turn's first call, where the
+  note tells it to ignore the request if the user has since moved on. Usage of an unpriced model
   adds nothing to `cost`, so a goal that switches to one keeps running past
   its cost budget until its token budget, if any, stops it. Clients warn
   about it when `cost.isPartial` is set on a goal with a cost budget.
@@ -1493,6 +1514,15 @@ persisted before it returns, and a retried request with the same
 `idempotencyKey` returns the recorded answer without changing the goal twice.
 The requests work while a turn runs; the model learns of the change through a
 hidden note before its next turn, so a running turn finishes on what it had.
+A new objective is the exception: when the running turn works on the active
+goal, its note reaches that turn at the model's next call and asks it to end.
+If the turn ends first, the next turn reads the note at its first call and
+works on the new objective instead. A loop or auto-fix turn, or a turn the
+goal does not own (one started while the goal was paused), reads it before its
+next turn. A turn that started on an older objective cannot complete the goal:
+`update_goal` with `complete` fails with `conflict` for the rest of that turn,
+quoting the new objective. The next continuation is bound to the new objective
+and can complete it; the goal is still charged for the refused turn.
 
 | Error | When | Client action |
 | --- | --- | --- |
@@ -1521,7 +1551,8 @@ an unfinished goal exists) and `update_goal` (`complete`, `blocked`, or
 for approval. Their results count the goal's running turns, as
 `PublicSession.goal` does. `update_goal` with `complete` fails with a
 conflict when the calling turn started before the user's last objective edit:
-the error quotes the new objective, so the model checks it before completing.
+the error quotes the new objective and asks the model to end the turn, so the
+next continuation checks it before completing.
 
 Interrupting a goal turn (`turn/interrupt`, or an approval answered with
 "cancel turn") pauses the goal on the server; the client sends nothing else.
@@ -1622,7 +1653,7 @@ without a turn recorded after the rewound message. Its `detail` has `kind: "goal
 | `tokensUsed`, `tokenBudget`, `costBudgetUsd`, `timeUsedSeconds` | as in `PublicGoal` | Counters right after the event. |
 | `reachedBudget` | as in `PublicGoal` | On `budget_limited`: the budget that stopped the goal. |
 | `cost` | `GoalCost` or absent | As in `PublicGoal`, right after the event. |
-| `error` | string or `null` | On `blocked` with `statusReason: "turn_failed"`: the failed turn's error message, or why the next turn cannot run, at most 300 characters. |
+| `error` | string or `null` | On `blocked`: why the goal was blocked and what to do next, at most 300 characters. With `statusReason: "turn_failed"`, the failed turn's error message or why the next turn cannot run; with `no_progress`, `tool_failures` or `model`, the server's explanation, as the message shows after its title. |
 | `turnId` | string or `null` | Only on a `set` the model made: the turn whose tool call set the goal. The notice entry itself has no `turnId` and sits where its time puts it, inside that turn. Not kept in `goal-notices.json`, so a notice read back after a resume lacks it. |
 
 The user's own actions (`goal/set`, `goal/clear`) record `set`, `edited`,
@@ -1681,12 +1712,11 @@ client renders those lists and never filters them by its own rules.
 - A refused switch or start is `INVALID_PARAMS` with `data.reason`:
   `not_found`, `disabled_by_organization`, `auto_approve_disabled`,
   `subagent` or `unavailable`.
-- On a Session of the experimental target runtime, switching the agent and
-  choosing `smart-approve` are refused with `NOT_IMPLEMENTED` and `data.reason` `target_runtime_unsupported`,
-  a model whose provider a target Session cannot run, one the conversation does
-  not fit, or, on a Session saved without its provider record, a model setting
-  for a model other than the one it runs, with `INVALID_PARAMS`; a model of
-  another provider applies from the next Turn, as on a local Session; see section 5.3 of
+- On a Session of the experimental target runtime, a model whose provider a
+  target Session cannot run, one the conversation does not fit, or, on a
+  Session saved without its provider record, a model setting for a model other
+  than the one it runs, is refused with `INVALID_PARAMS`; a model of another
+  provider applies from the next Turn, as on a local Session; see section 5.3 of
   `agents/harness/harness/docs/vibe-cli-app-server-migration.md`.
 - Compatibility with clients from before the split: a policy name sent as
   `agentConfig.agent` or `agentName` selects that policy, and
@@ -2324,8 +2354,10 @@ Vibe home `C:\Users\ada\.vibe`, build `3.2.0+r.3fa9c1d2e4b5`, machine id
     `$VIBE_HOME\active\shared-app-server\<key>.json`, in a directory with an
     owner-only DACL. The server refuses to start (exit 78) unless the user
     owns `$VIBE_HOME\active` and only the user, SYSTEM and Administrators may
-    write in it. Every Vibe process that makes `$VIBE_HOME\active`, any app
-    server registering, makes it with the user as its owner and the DACL it
+    write in it. An OWNER RIGHTS (`S-1-3-4`) ACE counts as the user's: it
+    grants the folder's owner only, as on a folder Python's `mkdtemp` made.
+    Every Vibe process that makes `$VIBE_HOME\active`, any app server
+    registering, makes it with the user as its owner and the DACL it
     inherits, even from an elevated terminal, whose token would otherwise make
     Administrators the owner. One that Administrators already own is refused,
     never fixed, with the advice to close every Vibe and delete it:
@@ -2392,10 +2424,16 @@ is never an OS service (no login item, user unit or scheduled task).
   reason. A refusal that happens before the log can exist (for example a
   `VIBE_HOME` owned by another user) leaves no stderr log, and the client shows
   the generic reason.
-- On macOS and Linux the server leads its own session. The CLI starts it either
-  with `setsid()` (in `pre_exec`), or as a plain child, and the server then
-  calls `setsid()` itself. A server started only in a new process group cannot
-  call `setsid()` (it already leads a group), and exits with 78.
+- On macOS and Linux the server leads its own session and is detached from the
+  starting CLI's parent-process tree. The CLI double-forks through a short-lived
+  detached monitor (already reparented to PID 1 or the nearest subreaper) that
+  starts the server in its own session (`setsid()`), relays startup failures and
+  early exit codes (75, 78) while the CLI holds the spawn lock, and exits once
+  election finishes so the serving process reparents directly to PID 1 (or the
+  nearest subreaper) with no zombie child left in the CLI. A server started
+  directly without `setsid()` calls `setsid()` itself; one started only in a new
+  process group cannot call `setsid()` (it already leads a group), and exits
+  with 78.
 - On Windows the server must outlive the CLI's job object: a server in a job
   object that kills its processes when the job closes
   (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) exits with 78, unless the job is a
@@ -2510,7 +2548,15 @@ Errors are `{"vibeHello":1,"ok":false,"error":...}`:
   `vibe status` and `vibe stop` say the server is too busy to check the CLI
   right now and to try again in a moment; `vibe stop` leaves it running, even
   with `--force`, since it answered. CLIs built before this error existed show it as a refusal of the
-  CLI and report the fallback reason `not_allowed`.
+  CLI and report the fallback reason `not_allowed`;
+- `check_failed` when an access check raised: a bug in the server, whose log
+  (`vibe.log`) has the traceback. Like `overloaded`, it says nothing about who
+  the peer is, and the connection is refused all the same. The `connect` client
+  uses a private server and says the shared one failed while checking it; it
+  does not try again, since the same check would fail again. `vibe status` and
+  `vibe stop` say the same and point to the log; `vibe stop` leaves the server
+  running, even with `--force`, since it answered. CLIs built before this error
+  existed show it as a refusal and report the fallback reason `not_allowed`.
 
 `status` and `stop` answer any build. A client shows a `state` value it does not
 know as is: values are only ever added.
@@ -2542,7 +2588,8 @@ hello error `not_allowed` with the `reason` below, and closes the connection:
 A check that cannot be completed, or that does not end within 5 seconds, fails
 with its own reason: a process tree or POSIX session the server cannot read
 gives `started_by_a_session`, and an executable it cannot read gives
-`not_vibe_cli`. The server logs the cause.
+`not_vibe_cli`. The server logs the cause. A check that raises instead gives
+the hello error `check_failed`, not a reason.
 
 The server runs at most 4 checks at once. A check that would start while 4
 run, as when several CLIs start together, waits for its turn, behind at most 64
@@ -2803,16 +2850,24 @@ attaches. Only the resume's `historyLimit`,
 `interruptLeftTurn` (which ends the running turn as interrupted) and the
 workspace roots of its `agentConfig` (which widen the folders the session may
 use) apply; the session keeps the client tools, plugins, environment and folder
-it runs with until it stops. A connection that declares other client tools
-still takes it back: a client tool it did not declare fails as a tool error
-when called. The resume fails with `conflict`:
+it runs with until it stops. After a take-back, platform reads made through
+the connection's credential selection use the new holder's credentials;
+model calls, commands and subagents keep the session's environment.
+A connection that declares other client tools still takes it back: a client
+tool it did not declare fails as a tool error when called. The resume fails
+with `conflict`:
 
 - when the connection reported another `account` than the one that left the
   session;
 - when another connection took it back first: that one is now its holder, and
   the resume gets `held_by_another_connection`;
-- when the connection holds a session that is busy (a turn, a compaction or
-  turn-end actions).
+- when the connection holds a busy session. Turn work (including a subagent's),
+  compaction, turn-end actions and a pending deletion of that session all count
+  as busy. So does an in-flight request on the connection that can start or
+  feed a turn or start compaction, even before the work begins: `turn/start`,
+  `turn/retry`, `turn/steer`, `session/turn/enqueue`, `session/turn/queue/resume`,
+  `session/turn/queue/steer`, `session/turn/queue/edit/save`,
+  `session/turn/queue/edit/cancel`, `goal/set`, `loops/run` or `session/compact`.
 
 A connection that holds an idle session first checks that the background
 session can be attached, then lets go of its own session as a resume that
@@ -3092,11 +3147,6 @@ environment. Taking back a [background session](#background-sessions) keeps
 the environment it runs with until it stops. Whether watching a running
 session from another client changes it is decided with VIBE-6438.
 
-A connection that sends `environment` never gets a session on the target
-runtime (`experimental_target_runtime`) until that runtime supports a
-per-session environment. The connection's new sessions stay on the local
-runtime (follow-up of VIBE-6456).
-
 **Credentials.** On the shared server, the persisted auth mechanism decides
 first (`effective_cli_auth_mechanism`):
 - with OIDC, `MISTRAL_API_KEY` comes only from the stored OIDC sign-in;
@@ -3160,7 +3210,7 @@ are read per client: the OIDC migration offer reads them,
 `VIBE_AUTH_MECHANISM`, and the CI variables (`CI`, `GITHUB_ACTIONS`, ...), from
 the calling connection's `environment.vars`.
 Every other one is process-wide and comes from the process that started the
-server: `VIBE_CLI_OIDC_ENABLED` and the OIDC configuration
+server: the OIDC configuration
 (`VIBE_CLI_OIDC_ISSUER`, `_CLIENT_ID`, `_REDIRECT_URI`, `_AUDIENCE`, `_SCOPE`,
 `_FLOW`, `_ORGANIZATION_ID`, `_WORKSPACE_ID`), since the OIDC sign-in it
 configures is shared by every client.
@@ -3451,6 +3501,20 @@ unloaded session's changes are seen before its next loop comes due).
 first unless a turn runs in it, and hold the session's resume claim while
 deleting so a wake under way finishes first. A client that closes its own
 channel to a loop session still closes it once no turn runs.
+
+When the server opens a session with the options its client saved (a left
+turn, a loop, a message from another session to a closed one, or a fork that
+names no options), it drops each saved `workspaceRoots` or `accessRoots`
+folder that is, or holds, one of the folders the connection lists in
+`initialize.capabilities.withdrawnRoots` (default `[]`). Folders inside a
+withdrawn one are kept. The server's own channels take the capability from the
+connection that started them. A client lists a folder it once gave every
+session, such as Desktop's shared attachments folder, so that sessions saved
+before it stopped doing so do not get it back. Entries that are not absolute
+paths are ignored. A source's saved `open_options.json` is not rewritten, and
+a session the client never opens again keeps the folder there, so the client
+keeps listing it for as long as such records may exist; a fork's new record
+leaves it out.
 
 Any app-server process sharing the session store may be asked to opt in, and
 the server makes sure only one of them resumes an owner's left turns at a time:

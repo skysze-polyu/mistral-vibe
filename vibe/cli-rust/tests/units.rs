@@ -164,6 +164,8 @@ mod crossterm_keys;
 mod cwd_follow;
 #[path = "units/debug_console.rs"]
 mod debug_console;
+#[path = "units/denied_tool_label.rs"]
+mod denied_tool_label;
 #[path = "units/departed_session_callbacks.rs"]
 mod departed_session_callbacks;
 #[path = "units/dir_complete.rs"]
@@ -408,6 +410,8 @@ mod observability_scrub;
 mod observability_sentry_filter;
 #[path = "units/oidc_device_fallback.rs"]
 mod oidc_device_fallback;
+#[path = "units/oidc_device_switch.rs"]
+mod oidc_device_switch;
 #[path = "units/oidc_migration.rs"]
 mod oidc_migration;
 #[path = "units/oidc_migration_forced.rs"]
@@ -458,6 +462,8 @@ mod option_hover;
 mod option_list;
 #[path = "units/org_picker.rs"]
 mod org_picker;
+#[path = "units/paragraph_lines.rs"]
+mod paragraph_lines;
 #[path = "units/paste_folds.rs"]
 mod paste_folds;
 #[path = "units/paste_image.rs"]
@@ -790,6 +796,10 @@ mod system_proxy;
 mod tab_bar;
 #[path = "units/tab_cells.rs"]
 mod tab_cells;
+#[path = "units/table_cell_glyphs.rs"]
+mod table_cell_glyphs;
+#[path = "units/table_cell_rectangle.rs"]
+mod table_cell_rectangle;
 #[path = "units/terminal_cwd.rs"]
 mod terminal_cwd;
 #[path = "units/terminal_notifier.rs"]

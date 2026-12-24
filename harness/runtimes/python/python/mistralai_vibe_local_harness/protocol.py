@@ -123,6 +123,11 @@ class RustToolGroupDefinition(RustProtocolModel):
     metadata: RustConnectorToolGroupMetadata | None = None
     icon_url: str | None = None
     tools: list[RustProvidedToolDefinition] = Field(default_factory=list)
+    # The group's skills: Core lists them with the group's connector entry in
+    # `search_tool_functions` results instead of the skill catalog.
+    skills: list[RustSkillDefinition] = Field(
+        default_factory=list, exclude_if=lambda value: not value
+    )
 
     @field_validator("name")
     @classmethod
@@ -257,6 +262,15 @@ class RustEnabledAgentTools(RustEnabledRuntimeToolFeature):
     )
     children_wake_idle_parent: bool = Field(
         default=False, exclude_if=lambda value: not value
+    )
+    concurrent_child_turn_limit: Annotated[int, Field(gt=0)] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    max_depth: Annotated[int, Field(gt=0)] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    current_depth: Annotated[int, Field(ge=0)] | None = Field(
+        default=None, exclude_if=lambda value: value is None
     )
 
 
@@ -682,7 +696,14 @@ class RustCustomGuidance(RustProtocolModel):
 type RustGuidanceSettings = Literal["none", "stock"] | RustCustomGuidance
 
 
+class RustCompactionPrompts(RustProtocolModel):
+    in_context: str
+
+
 class RustPromptSettings(RustProtocolModel):
+    compaction: RustCompactionPrompts | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     guidance: RustGuidanceSettings = "none"
 
 
@@ -755,6 +776,7 @@ class RustHarnessConfig(RustProtocolModel):
         skills = [
             skill for capabilities in capability_sets for skill in capabilities.skills
         ]
+        skills += [skill for group in tool_groups for skill in group.skills]
         _reject_duplicates("tool group name", [group.name for group in tool_groups])
         direct_names = [
             tool.name
@@ -1558,6 +1580,41 @@ class RustTurnStartedObservation(RustProtocolModel):
     )
 
 
+class RustTurnInputCommitted(RustProtocolModel):
+    """The Turn's pre_agent_turn hook passed its input on: Core keeps it from now on."""
+
+    type: Literal["committed"] = "committed"
+
+
+class RustTurnInputDiscarded(RustProtocolModel):
+    """The Turn ended while its pre_agent_turn hook held its input, so no model call read it."""
+
+    type: Literal["discarded"] = "discarded"
+    cause: Literal["skipped", "failure", "interrupt"]
+
+
+RustTurnInputOutcome = Annotated[
+    RustTurnInputCommitted | RustTurnInputDiscarded, Field(discriminator="type")
+]
+
+
+class RustTurnInputSettledObservation(RustProtocolModel):
+    """How the input a Turn's pre_agent_turn hook held ends, said once: kept, or discarded
+    right before the Turn's end.
+    """
+
+    type: Literal["turn_input_settled"] = "turn_input_settled"
+    turn_id: str
+    outcome: RustTurnInputOutcome
+    # The Turn's message as the hook received it: empty for a Turn started by context.
+    content: list[RustContentBlock]
+    # Each steer the hook held with the message, in the order Core took them. Omitted when
+    # empty.
+    steering: list[list[RustContentBlock]] = Field(
+        default_factory=list, exclude_if=lambda steering: not steering
+    )
+
+
 class RustTurnSteeringReceivedObservation(RustProtocolModel):
     type: Literal["turn_steering_received"] = "turn_steering_received"
     turn_id: str
@@ -1714,6 +1771,7 @@ class RustTurnInterruptedObservation(RustProtocolModel):
 
 RustObservation = Annotated[
     RustTurnStartedObservation
+    | RustTurnInputSettledObservation
     | RustTurnSteeringReceivedObservation
     | RustTurnSteeredObservation
     | RustNotificationReceivedObservation
@@ -1912,6 +1970,7 @@ class RustAgentMessageEvent(RustProtocolModel):
         Field(discriminator="kind"),
     ]
     mode: Literal["queue", "steer"]
+    message_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class RustContextMessageEvent(RustProtocolModel):
@@ -2702,7 +2761,11 @@ __all__ = [
     "RustTurn",
     "RustTurnCompletedObservation",
     "RustTurnFailedObservation",
+    "RustTurnInputCommitted",
+    "RustTurnInputDiscarded",
     "RustTurnInputKind",
+    "RustTurnInputOutcome",
+    "RustTurnInputSettledObservation",
     "RustTurnInterruptedObservation",
     "RustTurnSettings",
     "RustTurnStartedObservation",

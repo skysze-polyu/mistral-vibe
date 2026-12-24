@@ -1,12 +1,15 @@
 //! Prompt-queue requests and the ADR-0013 selection state machine.
 
+use std::sync::Arc;
+
 use serde_json::json;
 use vibe_rs::app::{App, Severity, Status};
 use vibe_rs::message_queue::{self as mq, QueueController, QueueItem};
+use vibe_rs::server::{Client, HistoryEntry, ImageAttachment, ImageSource, MessageContent};
 
 use crate::common::entries::user;
 use crate::support::wired::generating;
-use crate::support::{queued, stub, with_status};
+use crate::support::{queued, session_state, stub, with_status};
 
 fn generating_app() -> App {
     let mut app = with_status(generating());
@@ -597,6 +600,145 @@ async fn a_server_steer_that_beats_the_enqueue_answer_settles_the_prompt() {
     assert!(app.queue.is_empty());
     assert!(late_answer.is_none());
     assert!(!app.view.transcript.is_pending(&message_id));
+}
+
+/// Start `text` on a ready session; returns the app, its client and the prompt's id.
+fn sent_prompt(text: &str) -> (App, Arc<Client>, String) {
+    let mut app = App::default();
+    app.session.session_id = Some("sess".into());
+    app.session.status = Status::Ready;
+    let client = stub();
+    mq::enqueue_prompt(&mut app, &client, text.to_owned());
+    let message_id = app.queue.items[0].message_id.clone();
+    (app, client, message_id)
+}
+
+/// The first row's text and image count, once the server owns it.
+fn shown_prompt(app: &App) -> (String, usize) {
+    let shown = app.view.transcript.entry(0).expect("mounted");
+    assert!(!shown.local);
+    let HistoryEntry::Message(message) = shown.entry else {
+        panic!("not a message");
+    };
+    let images = message
+        .content
+        .iter()
+        .filter(|block| matches!(block, MessageContent::Image { .. }))
+        .count();
+    (message.text("\n"), images)
+}
+
+#[tokio::test]
+async fn an_acceptance_after_a_live_snapshot_keeps_the_server_text() {
+    let (mut app, client, message_id) = sent_prompt("PR watch");
+    let echo = || user(&message_id, "PR watch: https://example.test/pull/1").completed();
+    app.view.transcript.add(&echo().wrapped());
+    let state = session_state("sess", vec![echo().json()]);
+    app.view.transcript.load_live_snapshot(&state);
+
+    mq::apply_event(&mut app, &client, accepted(&message_id, "q-1"));
+
+    let text = "PR watch: https://example.test/pull/1".to_owned();
+    assert_eq!(shown_prompt(&app), (text, 0));
+}
+
+#[tokio::test]
+async fn an_acceptance_after_the_echo_still_shows_the_prepared_images() {
+    let (mut app, client, message_id) = sent_prompt("look at @shot.png");
+    let shot = ImageAttachment {
+        source: ImageSource::File {
+            path: "/tmp/shot.png".into(),
+        },
+        alias: "shot.png".into(),
+        mime_type: "image/png".into(),
+    };
+    // The echo carries the image, but the row keeps the client's projection until a snapshot.
+    let content = json!([
+        {"type": "text", "text": "look at @shot.png"},
+        {"type": "image", "attachment": shot.clone()},
+    ]);
+    let echo = user(&message_id, "look at @shot.png")
+        .completed()
+        .set("content", content);
+    app.view.transcript.add(&echo.wrapped());
+
+    let event = mq::QueueEvent::Accepted {
+        message_id: message_id.clone(),
+        queue_item_id: "q-1".into(),
+        session_id: "sess".into(),
+        images: vec![shot],
+        mentions: None,
+    };
+    mq::apply_event(&mut app, &client, event);
+
+    assert_eq!(shown_prompt(&app), ("look at @shot.png".to_owned(), 1));
+}
+
+/// Edit a queued prompt to `edited`, then start its turn while the replace is in flight.
+fn edited_then_started(edited: &str) -> (App, Arc<Client>, String) {
+    let mut app = generating_app();
+    let client = stub();
+    mq::enqueue_prompt(&mut app, &client, "PR watch".to_owned());
+    let message_id = app.queue.items[0].message_id.clone();
+    mq::apply_event(&mut app, &client, accepted(&message_id, "q-1"));
+    app.queue.selected = Some(message_id.clone());
+    mq::replace_selected(&mut app, &client, edited.to_owned());
+    assert!(mq::turn_started(&mut app, &client, "q-1"));
+    (app, client, message_id)
+}
+
+/// The replace answer for `message_id`, landing after the server's echo.
+fn replaced(
+    app: &App,
+    message_id: &str,
+    text: &str,
+    images: Vec<ImageAttachment>,
+) -> mq::QueueEvent {
+    mq::QueueEvent::GroupReplaced {
+        server_message_id: message_id.into(),
+        revision: app.queue.items[0].revision,
+        covered: vec![(message_id.into(), text.into(), images, None)],
+        delivered: vec![message_id.into()],
+        outcome: mq::ReplacementOutcome::Replaced,
+    }
+}
+
+fn shot() -> ImageAttachment {
+    ImageAttachment {
+        source: ImageSource::File {
+            path: "/tmp/shot.png".into(),
+        },
+        alias: "shot.png".into(),
+        mime_type: "image/png".into(),
+    }
+}
+
+#[tokio::test]
+async fn a_replace_settling_after_a_live_snapshot_keeps_the_server_text() {
+    let (mut app, client, message_id) = edited_then_started("PR watch @shot.png");
+    let server_text = "PR watch @shot.png: https://example.test/pull/1";
+    let echo = || user(&message_id, server_text).completed();
+    app.view.transcript.add(&echo().wrapped());
+    let state = session_state("sess", vec![echo().json()]);
+    app.view.transcript.load_live_snapshot(&state);
+
+    let event = replaced(&app, &message_id, "PR watch @shot.png", vec![shot()]);
+    mq::apply_event(&mut app, &client, event);
+
+    assert_eq!(shown_prompt(&app), (server_text.to_owned(), 1));
+    assert!(app.queue.is_empty());
+}
+
+#[tokio::test]
+async fn a_replace_settling_after_the_echo_shows_the_edited_text_and_images() {
+    let (mut app, client, message_id) = edited_then_started("look at @shot.png");
+    let echo = user(&message_id, "look at @shot.png").completed();
+    app.view.transcript.add(&echo.wrapped());
+
+    let event = replaced(&app, &message_id, "look at @shot.png", vec![shot()]);
+    mq::apply_event(&mut app, &client, event);
+
+    assert_eq!(shown_prompt(&app), ("look at @shot.png".to_owned(), 1));
 }
 
 fn accepted(message_id: &str, queue_item_id: &str) -> mq::QueueEvent {

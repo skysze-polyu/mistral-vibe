@@ -15,8 +15,7 @@ const STORED_KEY_TITLE: &str = "Mistral API key rejected";
 const EXPIRED_SIGN_IN_TITLE: &str = "Mistral sign-in expired";
 const SIGNING_IN_TITLE: &str = "Signing in with Mistral";
 const STORED_KEY_NOTE: &str = "Your stored Mistral API key was rejected or revoked. Sign in with your Mistral account or enter a new API key to continue.";
-const EXPIRED_SIGN_IN_NOTE: &str =
-    "Your Mistral account sign-in expired or was revoked. Sign in again to continue.";
+const EXPIRED_SIGN_IN_NOTE: &str = "Your Mistral sign-in expired, so Mistral models and connectors are unavailable. Sign in again now, or press Esc to dismiss and run /login anytime.";
 const STORED_KEY_OPTIONS: [(&str, &str); 2] = [
     (
         "Sign in with Mistral",
@@ -53,7 +52,7 @@ fn draw_prompt(app: &mut App, f: &mut Frame, area: Rect) {
                 &STORED_KEY_OPTIONS,
                 &STORED_KEY_HINTS,
             ),
-            RecoveryReason::ExpiredSignIn => (
+            RecoveryReason::ExpiredSignIn | RecoveryReason::ManualLogin => (
                 EXPIRED_SIGN_IN_TITLE,
                 EXPIRED_SIGN_IN_NOTE,
                 &EXPIRED_SIGN_IN_OPTIONS,
@@ -61,9 +60,20 @@ fn draw_prompt(app: &mut App, f: &mut Frame, area: Rect) {
             ),
         };
     let note_lines = wrap_hard(note, inner);
+    let retry_lines: Vec<String> = app
+        .oidc_recovery
+        .retry_message
+        .as_deref()
+        .map(|msg| wrap_hard(msg, inner))
+        .unwrap_or_default();
+    let retry_rows = if retry_lines.is_empty() {
+        0
+    } else {
+        retry_lines.len() + 1
+    };
     let extra = hint_line::extra(hints, area.width);
-    // Borders (2) + title (1) + blank (1) + note + blank (1) + options + blank (1) + footer (1).
-    let height = (7 + note_lines.len() + options.len()) as u16 + extra;
+    // Borders (2) + title (1) + blank (1) + note + optional retry + blank (1) + options + blank (1) + footer (1).
+    let height = (7 + note_lines.len() + retry_rows + options.len()) as u16 + extra;
     bottom_app::draw(
         app,
         f,
@@ -87,6 +97,17 @@ fn draw_prompt(app: &mut App, f: &mut Frame, area: Rect) {
                 }
                 f.buffer_mut().set_stringn(x, y, line, width as usize, base);
                 y += 1;
+            }
+            if !retry_lines.is_empty() {
+                y += 1;
+                let warn = theme::on_bg::plain().fg(theme::text_warning());
+                for line in &retry_lines {
+                    if y >= max_y {
+                        break;
+                    }
+                    f.buffer_mut().set_stringn(x, y, line, width as usize, warn);
+                    y += 1;
+                }
             }
             y += 1;
             let visible_rows = max_y.saturating_sub(y).min(options.len() as u16);
@@ -207,6 +228,9 @@ fn signing_in_hints(view: &SignInView) -> Vec<Hint> {
         || view.verification_uri.is_some()
     {
         result.push(("c", action::COPY));
+    }
+    if view.can_switch_to_device_flow() {
+        result.push(("d", action::USE_DEVICE_CODE));
     }
     result.push(hints::CANCEL);
     result

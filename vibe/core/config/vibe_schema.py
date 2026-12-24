@@ -1382,6 +1382,16 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
             ),
         )
     )
+    experimental_minimal_harness_prompt: Annotated[bool, WithReplaceMerge()] = Field(
+        default=False,
+        description=(
+            "Experimental: omit the harness's stock guidance block, the client"
+            " surface wrapper, and packaged Vibe/CLI self-help plugins while"
+            " keeping user, project, and client-supplied feature plugins intact."
+            " Set by the vibe_cli_minimal_harness_prompt experiment. Read when a"
+            " session opens."
+        ),
+    )
     experimental_enable_storage_usage: Annotated[bool, WithReplaceMerge()] = Field(
         default=False,
         description=(
@@ -1485,7 +1495,11 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
         description=(
             "Create new Sessions on the target runtime. Experimental: such a"
             " Session refuses capabilities it does not support yet (such as"
-            " plugins, hooks, and MCP Apps)."
+            " plugins, hooks, and MCP Apps). Only your user config (config.toml"
+            " or config.d), your organization's config, or"
+            " VIBE_EXPERIMENTAL_TARGET_RUNTIME sets it — or, when none of those"
+            " does, the vibe_cli_target_runtime_migration GrowthBook rollout (a"
+            " project config or agent profile is ignored, with a warning)."
         ),
     )
 
@@ -1683,6 +1697,10 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
         default_factory=dict
     )
     managed_shell_tools_enabled: Annotated[bool, WithReplaceMerge()] = False
+    headless_keep_processes: Annotated[bool, WithReplaceMerge()] = Field(
+        default=True,
+        description="Leave local Unix background services running after a successful headless run.",
+    )
     enable_background_processes: Annotated[bool, WithReplaceMerge()] = Field(
         default=True,
         description=(

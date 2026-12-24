@@ -35,7 +35,9 @@ from vibe.core.platform_auth import (
     PlatformCredentialTarget,
 )
 from vibe.setup.auth._auth_mechanism import (
+    AUTH_MECHANISM_ENV_VAR,
     AuthMechanism,
+    AuthMechanismSource,
     write_persisted_auth_mechanism,
 )
 from vibe.setup.auth._cli_oidc_platform_credentials import (
@@ -65,13 +67,11 @@ def _select(
 
 
 @pytest.mark.parametrize("entrypoint", ["cli", "programmatic", "acp"])
-def test_cli_clients_use_the_cli_session_under_the_flag(monkeypatch, entrypoint):
+def test_cli_clients_use_the_cli_session_by_default(monkeypatch, entrypoint):
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
-    monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED", raising=False)
     assert isinstance(_select(entrypoint), CliOidcPlatformCredentialProvider)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
-    assert isinstance(_select(entrypoint), CliOidcPlatformCredentialProvider)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
+    monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://unregistered.example")
+    monkeypatch.delenv("VIBE_CLI_OIDC_CLIENT_ID", raising=False)
     assert isinstance(_select(entrypoint), ApiKeyPlatformCredentialProvider)
 
 
@@ -81,7 +81,6 @@ async def test_other_clients_never_borrow_the_cli_session(monkeypatch, entrypoin
     # A stored CLI sign-in and the flag leaked into a non-CLI connection's
     # environment: the API-key fallback must not borrow the CLI user's ID token.
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setattr(
         "vibe.setup.auth._oidc_runtime.read_stored_oidc_tokens",
         lambda: pytest.fail("the CLI session was read"),
@@ -107,7 +106,6 @@ async def test_other_clients_still_resolve_their_own_api_key_under_oidc_flag(
     being enabled neither borrows the CLI session nor blocks reading their own
     API key.
     """
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
     monkeypatch.setenv("MISTRAL_API_KEY", "non-cli-key")
     monkeypatch.setattr(
         "vibe.setup.auth._oidc_runtime.read_stored_oidc_tokens",
@@ -128,7 +126,6 @@ async def test_other_clients_still_resolve_their_own_api_key_under_oidc_flag(
 async def test_a_desktop_without_its_sign_in_borrows_neither_the_cli_session_nor_a_key(
     monkeypatch,
 ):
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("MISTRAL_API_KEY", "api-key-of-another-environment")
     monkeypatch.setattr(
         "vibe.setup.auth._oidc_runtime.read_stored_oidc_tokens",
@@ -152,22 +149,20 @@ def test_the_extension_oidc_pair_uses_the_extensions_own_key_first(monkeypatch):
     # authenticates with its own persisted API key — the method the old ACP
     # agent used — and only falls to the borrowed OIDC session when no key
     # resolves.
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_EXTENSION_KEY_FALLBACK", "true")
     write_persisted_auth_mechanism(AuthMechanism.OIDC)
     assert isinstance(_select("desktop"), ExtensionCredentialProvider)
 
 
 @pytest.mark.asyncio
-async def test_the_extension_pair_prefers_the_stored_key_over_the_oidc_session(
-    monkeypatch,
-):
-    # A persisted API key always wins: a stale or rotated OIDC snapshot (the
-    # CLI rotates the refresh token on use) must never shadow the working
-    # key.
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+async def test_the_extension_pair_prefers_the_stored_key_while_unmigrated(monkeypatch):
+    # While unmigrated (no explicit persisted OIDC — e.g. inferred or absent),
+    # the persisted API key wins so a stale or rotated OIDC snapshot never
+    # shadows the working key.
     monkeypatch.setenv("VIBE_EXTENSION_KEY_FALLBACK", "true")
-    write_persisted_auth_mechanism(AuthMechanism.OIDC)
+    write_persisted_auth_mechanism(
+        AuthMechanism.OIDC, source=AuthMechanismSource.INFERRED
+    )
     monkeypatch.setenv("MISTRAL_API_KEY", "stored-key")
     monkeypatch.setenv("VIBE_TEST_DISABLE_KEYRING", "1")
     provider = _select("desktop")
@@ -189,7 +184,6 @@ async def test_the_extension_pair_falls_to_the_oidc_session_when_no_key_resolves
     # OIDC-only sign-in stores the marker, which the key provider refuses to
     # send; the borrowed OIDC session answers instead. With the store empty
     # (keyring disabled in tests) that is the sign-in-again reason.
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_EXTENSION_KEY_FALLBACK", "true")
     write_persisted_auth_mechanism(AuthMechanism.OIDC)
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
@@ -209,7 +203,6 @@ async def test_the_extension_pair_survives_an_api_key_persisted_mechanism(monkey
     # e2e harness included — the persisted CLI mechanism is inferred as
     # api_key. The extension's spawned app-server must still authenticate with
     # its own key, not be refused as a Desktop connection without its sign-in.
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_EXTENSION_KEY_FALLBACK", "true")
     write_persisted_auth_mechanism(AuthMechanism.API_KEY)
     monkeypatch.setenv("MISTRAL_API_KEY", "extension-key")
@@ -225,15 +218,14 @@ async def test_the_extension_pair_survives_an_api_key_persisted_mechanism(monkey
     assert resolved.headers == {"Authorization": "Bearer extension-key"}
 
 
-def test_the_extension_key_fallback_gate_alone_lends_nothing(monkeypatch):
-    # OIDC is default-on now; the pair is incomplete only when the flag is off.
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
+def test_the_extension_key_fallback_gate_requires_registered_oidc_issuer(monkeypatch):
+    monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://unregistered.example")
+    monkeypatch.delenv("VIBE_CLI_OIDC_CLIENT_ID", raising=False)
     monkeypatch.setenv("VIBE_EXTENSION_KEY_FALLBACK", "true")
     assert isinstance(_select("desktop"), DesktopCredentialUnavailable)
 
 
 def test_the_oidc_flag_without_the_extension_gate_still_refuses_desktop(monkeypatch):
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.delenv("VIBE_EXTENSION_KEY_FALLBACK", raising=False)
     assert isinstance(_select("desktop"), DesktopCredentialUnavailable)
 
@@ -261,7 +253,6 @@ async def test_default_platform_credentials_uses_cli_oidc_provider_under_flag(
 
 
 def test_a_connection_provider_wins_over_the_cli_session(monkeypatch):
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
 
     async def unused(_: object) -> object:
         raise AssertionError
@@ -274,7 +265,6 @@ def test_a_connection_provider_wins_over_the_cli_session(monkeypatch):
 
 
 def test_other_providers_keep_their_api_key(monkeypatch):
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     assert isinstance(
         _select("cli", env_var="GATEWAY_API_KEY"), ApiKeyPlatformCredentialProvider
     )
@@ -293,7 +283,6 @@ async def test_each_connection_selects_its_own_provider(
     monkeypatch, process_services: ProcessServices, entrypoint, desktop_broker, expected
 ):
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     client_transport, server_transport = memory_transport_pair()
     server = await create_harness_server(
         server_transport,
@@ -322,7 +311,6 @@ async def test_the_bound_selection_reaches_host_reads(
     monkeypatch, process_services: ProcessServices
 ):
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     process = HarnessProcess(services=process_services)
     client_transport, server_transport = memory_transport_pair()
     server = await create_harness_server(
@@ -353,7 +341,6 @@ def _signed_in_cli(monkeypatch) -> None:
 
     write_persisted_auth_mechanism(AuthMechanism.OIDC)
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_CLI_OIDC_ORGANIZATION_ID", "org")
     config = OidcConfig.from_env()
     tokens = OidcTokens(
@@ -422,24 +409,24 @@ async def test_a_token_the_platform_rejected_stays_withheld_on_the_connection(
         await client.close()
 
 
-def test_a_connection_keeps_its_cli_provider_across_flag_changes_and_reads_api_keys_afresh(
+def test_a_connection_keeps_its_cli_provider_across_env_changes_and_reads_api_keys_afresh(
     monkeypatch,
 ):
     """*Prepare*: Two CLI connections: one initialized under OIDC mode, one
       under API-key mode.
-    *Do*: Ask for the Mistral credential twice, flip the rollout flag, and ask
+    *Do*: Ask for the Mistral credential twice, change env overrides, and ask
       again on each connection.
     *Assert*: The OIDC connection keeps its single CLI OIDC provider even
-      after the flag turns off; the API-key connection keeps building fresh
-      API-key providers even after the flag turns on.
+      after ``VIBE_AUTH_MECHANISM=api_key`` is set; the API-key connection
+      keeps building fresh API-key providers even after the override clears.
     """
     # Prepare
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.delenv("VIBE_AUTH_MECHANISM", raising=False)
     oidc_selection = ConnectionCredentialSelection(
         client=_client("cli"), connection=None, tenants=OidcTenantResolver()
     )
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
+    monkeypatch.setenv("VIBE_AUTH_MECHANISM", "api_key")
     api_key_selection = ConnectionCredentialSelection(
         client=_client("cli"), connection=None, tenants=OidcTenantResolver()
     )
@@ -448,18 +435,18 @@ def test_a_connection_keeps_its_cli_provider_across_flag_changes_and_reads_api_k
     first_oidc = oidc_selection("MISTRAL_API_KEY")
     second_oidc = oidc_selection("MISTRAL_API_KEY")
     first_api_key = api_key_selection("MISTRAL_API_KEY")
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
-    after_flag_on_api_key = api_key_selection("MISTRAL_API_KEY")
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
-    after_flag_off_oidc = oidc_selection("MISTRAL_API_KEY")
+    monkeypatch.delenv("VIBE_AUTH_MECHANISM", raising=False)
+    after_override_cleared_api_key = api_key_selection("MISTRAL_API_KEY")
+    monkeypatch.setenv("VIBE_AUTH_MECHANISM", "api_key")
+    after_override_set_oidc = oidc_selection("MISTRAL_API_KEY")
 
     # Assert
     assert isinstance(first_oidc, CliOidcPlatformCredentialProvider)
     assert second_oidc is first_oidc
-    assert after_flag_off_oidc is first_oidc
+    assert after_override_set_oidc is first_oidc
     assert isinstance(first_api_key, ApiKeyPlatformCredentialProvider)
-    assert isinstance(after_flag_on_api_key, ApiKeyPlatformCredentialProvider)
-    assert after_flag_on_api_key is not first_api_key
+    assert isinstance(after_override_cleared_api_key, ApiKeyPlatformCredentialProvider)
+    assert after_override_cleared_api_key is not first_api_key
 
 
 def test_a_connection_caches_its_extension_provider(monkeypatch):
@@ -472,7 +459,6 @@ def test_a_connection_caches_its_extension_provider(monkeypatch):
     """
     # Prepare
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_EXTENSION_KEY_FALLBACK", "true")
     selection = ConnectionCredentialSelection(
         client=_client("desktop"), connection=None, tenants=OidcTenantResolver()
@@ -511,7 +497,6 @@ async def test_persisted_api_key_selection_survives_restart_and_flag_enablement(
     _signed_in_cli(monkeypatch)
     write_persisted_auth_mechanism(AuthMechanism.API_KEY)
     assert read_persisted_auth_mechanism() is AuthMechanism.API_KEY
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("MISTRAL_API_KEY", "persisted-api-key")
 
     process = HarnessProcess(services=process_services)
@@ -548,7 +533,6 @@ async def test_persisted_oidc_selection_survives_restart_and_flag_disablement(
 
     _signed_in_cli(monkeypatch)
     write_persisted_auth_mechanism(AuthMechanism.OIDC)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     monkeypatch.setenv("MISTRAL_API_KEY", "leftover-dotenv-key")
     record_env_value_origin(
         "MISTRAL_API_KEY", "leftover-dotenv-key", EnvValueOrigin.VIBE_HOME_ENV_FILE
@@ -602,7 +586,6 @@ async def test_another_cli_setup_does_not_switch_existing_connection_but_applies
     )
     from vibe.setup.auth._oidc_service import OidcService
 
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     # Loaded from $VIBE_HOME/.env at start, which still holds it.
     GLOBAL_ENV_FILE.path.parent.mkdir(parents=True, exist_ok=True)
     GLOBAL_ENV_FILE.path.write_text("MISTRAL_API_KEY=initial-key\n", encoding="utf-8")
@@ -629,7 +612,6 @@ async def test_another_cli_setup_does_not_switch_existing_connection_but_applies
         )
 
         # Connection B explicitly runs OIDC setup.
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
         attempt = SimpleNamespace(
             attempt_id="attempt-1",
             authorization_url="https://auth.mistral.ai/authorize",
@@ -670,7 +652,6 @@ async def test_another_cli_setup_does_not_switch_existing_connection_but_applies
         assert resolved_a.headers == {"Authorization": "Bearer initial-key"}
 
         # A brand-new connection inherits the persisted OIDC mechanism.
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
         process_c = HarnessProcess(services=process_services)
         server_c, client_c = await _cli_connection(process_c)
         try:
@@ -763,20 +744,17 @@ async def test_platform_credential_headers_follows_connections_bound_mechanism(
     _, client_oidc = await _cli_connection(process_oidc)
 
     write_persisted_auth_mechanism(AuthMechanism.API_KEY)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     process_key = HarnessProcess(services=process_services)
     _, client_key = await _cli_connection(process_key)
 
     try:
         # Turn the flag back on: the API-key connection is still refused.
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
         with pytest.raises(Exception, match="only served to CLI OIDC clients"):
             await client_key.request(
                 "platformCredentials/headers", {"url": "https://api.mistral.ai/v1"}
             )
 
         # Turn the flag off and leave API-key persisted: the OIDC connection still works.
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
         response = await client_oidc.request(
             "platformCredentials/headers", {"url": "https://api.mistral.ai/v1"}
         )
@@ -800,7 +778,6 @@ async def test_initialize_exposes_bound_cli_auth_mechanism_and_omits_for_desktop
 
     # Persisted OIDC with rollout flag off -> initialize reports "oidc".
     write_persisted_auth_mechanism(AuthMechanism.OIDC)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     client_transport, server_transport = memory_transport_pair()
     server = await create_harness_server(
@@ -836,7 +813,6 @@ async def test_initialize_exposes_bound_cli_auth_mechanism_and_omits_for_desktop
 
     # Persisted API key with rollout flag on -> initialize reports "api_key".
     write_persisted_auth_mechanism(AuthMechanism.API_KEY)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     client_transport, server_transport = memory_transport_pair()
     server = await create_harness_server(
         server_transport,
@@ -1125,7 +1101,6 @@ async def test_explicit_shell_api_key_overrides_persisted_oidc_without_mutating_
     )
 
     write_persisted_auth_mechanism(AuthMechanism.OIDC)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("MISTRAL_API_KEY", "editor-secret-api-key")
 
     with caplog.at_level("INFO"):
@@ -1396,7 +1371,6 @@ async def test_a_cli_connection_binds_its_mechanism_from_the_environment_it_sent
 
     # Prepare
     write_persisted_auth_mechanism(AuthMechanism.OIDC)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     if process_key is None:
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     else:
@@ -1452,7 +1426,6 @@ async def test_ignore_shell_api_key_binds_oidc_for_interactive_and_api_key_for_p
         monkeypatch.delenv(var, raising=False)
 
     write_persisted_auth_mechanism(AuthMechanism.OIDC, ignore_shell_api_key=True)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("MISTRAL_API_KEY", "shell-key")
 
     for ep in ("cli", "acp"):
@@ -1499,10 +1472,11 @@ async def test_expired_oidc_with_ignore_shell_api_key_never_falls_back_in_cli_an
       and ``programmatic`` vs interactive ``cli`` inside a shared app server.
     """
     from tests.conftest import build_test_vibe_config
+    from vibe.app_server._otel import _resolve_export_target
     from vibe.app_server._runtime import _require_active_provider_credential
     from vibe.core.config.models import MissingAPIKeyError
+    from vibe.core.config.otel import OtelConfig
     from vibe.core.platform_auth._mistral import default_platform_credentials
-    from vibe.core.tracing import build_otel_span_exporter_config
     from vibe.setup.auth._auth_mechanism import (
         AUTH_MECHANISM_ENV_VAR,
         AuthMechanism,
@@ -1527,7 +1501,6 @@ async def test_expired_oidc_with_ignore_shell_api_key_never_falls_back_in_cli_an
         monkeypatch.delenv(var, raising=False)
 
     write_persisted_auth_mechanism(AuthMechanism.OIDC, ignore_shell_api_key=True)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_TOKEN_STORE", "file")
     monkeypatch.setenv("MISTRAL_API_KEY", "shell-key")
 
@@ -1561,12 +1534,10 @@ async def test_expired_oidc_with_ignore_shell_api_key_never_falls_back_in_cli_an
         default_platform_credentials("MISTRAL_API_KEY", entrypoint="programmatic"),
         ApiKeyPlatformCredentialProvider,
     )
-    otel_prog = build_otel_span_exporter_config(
-        None, config.get_mistral_provider(), entrypoint="programmatic"
+    otel_cfg = OtelConfig(
+        enable_otel=True, mistral_provider=config.get_mistral_provider()
     )
-    assert otel_prog is not None
-    assert otel_prog.use_cli_oidc is False
-    assert otel_prog.headers == {"Authorization": "Bearer shell-key"}
+    assert _resolve_export_target(otel_cfg) is None
 
     with connection_api_key_policy(allow_cli_oidc=False):
         assert uses_cli_oidc_credential("MISTRAL_API_KEY") is False
@@ -1574,9 +1545,7 @@ async def test_expired_oidc_with_ignore_shell_api_key_never_falls_back_in_cli_an
             default_platform_credentials("MISTRAL_API_KEY"),
             ApiKeyPlatformCredentialProvider,
         )
-        otel_policy = build_otel_span_exporter_config(
-            None, config.get_mistral_provider()
-        )
+        otel_policy = _resolve_export_target(otel_cfg)
         assert otel_policy is not None
         assert otel_policy.use_cli_oidc is False
         assert otel_policy.headers == {"Authorization": "Bearer shell-key"}
@@ -1723,9 +1692,8 @@ async def _initialize_cli_on_a_cold_legacy_keyring(
     for name in list(os.environ):
         if name.startswith("VIBE_CLI_OIDC_"):
             monkeypatch.delenv(name)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
-    config = OidcConfig.from_env(require_flag=False)
+    config = OidcConfig.from_env()
     signed_in = OidcTokens(
         issuer=config.issuer,
         client_id=config.client_id,
@@ -1801,3 +1769,310 @@ async def test_a_cli_connection_waits_for_the_keyring_no_longer_than_its_cap(
 
     # Assert
     assert took < 1.0
+
+
+def test_vscode_entrypoint_selects_extension_provider_without_env_gate(monkeypatch):
+    """First-class ``entrypoint="vscode"`` selects ``ExtensionCredentialProvider``
+    without requiring ``VIBE_EXTENSION_KEY_FALLBACK``, falls back to API-key
+    provider when OIDC is disabled or for non-Mistral providers, and never
+    affects Electron Desktop (``entrypoint="desktop"`` without the env gate).
+    """
+    monkeypatch.delenv("VIBE_EXTENSION_KEY_FALLBACK", raising=False)
+    assert isinstance(_select("vscode"), ExtensionCredentialProvider)
+    assert isinstance(
+        _select("vscode", env_var="GATEWAY_API_KEY"), ApiKeyPlatformCredentialProvider
+    )
+    assert isinstance(_select("desktop"), DesktopCredentialUnavailable)
+
+    monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://unregistered.example")
+    monkeypatch.delenv("VIBE_CLI_OIDC_CLIENT_ID", raising=False)
+    assert isinstance(_select("vscode"), ApiKeyPlatformCredentialProvider)
+    assert isinstance(_select("desktop"), DesktopCredentialUnavailable)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("entrypoint", "fallback_env"), [("vscode", None), ("desktop", "true")]
+)
+async def test_extension_prefers_oidc_first_after_explicit_migration_on_public_saas(
+    monkeypatch, entrypoint: AgentEntrypoint, fallback_env: str | None
+):
+    """After explicit OIDC migration on public Mistral SaaS, a leftover shell
+    or unremovable API key cannot hijack a VS Code connection back to API-key
+    mode — both with valid OIDC tokens and when OIDC requires re-auth.
+    """
+    if fallback_env is None:
+        monkeypatch.delenv("VIBE_EXTENSION_KEY_FALLBACK", raising=False)
+    else:
+        monkeypatch.setenv("VIBE_EXTENSION_KEY_FALLBACK", fallback_env)
+    monkeypatch.delenv(AUTH_MECHANISM_ENV_VAR, raising=False)
+    monkeypatch.delenv("VIBE_CUSTOM_CONSOLE_URL", raising=False)
+
+    _signed_in_cli(monkeypatch)
+    monkeypatch.setenv("MISTRAL_API_KEY", "leftover-shell-key")
+
+    provider = _select(entrypoint)
+    assert isinstance(provider, ExtensionCredentialProvider)
+    assert provider.prefers_oidc_for("https://api.mistral.ai/v1")
+
+    resolved = await provider.resolve(
+        PlatformCredentialTarget(base_url="https://api.mistral.ai/v1")
+    )
+    assert isinstance(resolved, PlatformCredentialSnapshot)
+    assert resolved.kind == "oidc_id_token"
+    assert resolved.headers["Authorization"] == "Bearer cli-id-token"
+    principal = provider.cached_principal()
+    assert principal is not None and principal.startswith("oidc:v1:")
+    telemetry = provider.auth_telemetry()
+    assert telemetry is not None
+    assert telemetry.auth_mechanism == "oidc"
+    assert telemetry.auth_mechanism_source == "explicit"
+    assert telemetry.credential_source == "cli_oidc"
+
+    # Explicit VIBE_AUTH_MECHANISM=api_key override restores API-key precedence
+    # for connections initialized under that override, without flipping an
+    # already-bound provider.
+    monkeypatch.setenv(AUTH_MECHANISM_ENV_VAR, "api_key")
+    assert provider.prefers_oidc_for("https://api.mistral.ai/v1")
+    overridden_provider = _select(entrypoint)
+    assert isinstance(overridden_provider, ExtensionCredentialProvider)
+    assert not overridden_provider.prefers_oidc_for("https://api.mistral.ai/v1")
+    overridden = await overridden_provider.resolve(
+        PlatformCredentialTarget(base_url="https://api.mistral.ai/v1")
+    )
+    assert isinstance(overridden, PlatformCredentialSnapshot)
+    assert overridden.kind == "api_key"
+    assert overridden.headers == {"Authorization": "Bearer leftover-shell-key"}
+
+    # Custom/on-prem/MAIS console URL keeps API-key precedence even with
+    # explicit OIDC persisted and no env override — and target-aware identity
+    # and telemetry report the API key (matching resolve), never the OIDC user.
+    monkeypatch.delenv(AUTH_MECHANISM_ENV_VAR, raising=False)
+    assert not provider.prefers_oidc_for("https://api.corp.internal/v1")
+    custom = await provider.resolve(
+        PlatformCredentialTarget(base_url="https://api.corp.internal/v1")
+    )
+    assert isinstance(custom, PlatformCredentialSnapshot)
+    assert custom.kind == "api_key"
+    assert custom.headers == {"Authorization": "Bearer leftover-shell-key"}
+    from vibe.core.platform_auth import auth_telemetry_for, cached_principal_for
+    from vibe.setup.auth.whoami import credential_principal
+
+    saas_principal = cached_principal_for(provider, "https://api.mistral.ai/v1")
+    custom_principal = cached_principal_for(provider, "https://api.corp.internal/v1")
+    assert saas_principal is not None and saas_principal.startswith("oidc:v1:")
+    assert custom_principal == custom.principal
+    assert (
+        await credential_principal(provider, "https://api.corp.internal/v1")
+        == custom.principal
+    )
+    saas_telemetry = auth_telemetry_for(provider, "https://api.mistral.ai/v1")
+    custom_telemetry = auth_telemetry_for(provider, "https://api.corp.internal/v1")
+    assert saas_telemetry is not None and saas_telemetry.auth_mechanism == "oidc"
+    assert custom_telemetry is not None and custom_telemetry.auth_mechanism == "api_key"
+
+    # Admin-pinned custom console keeps API-key precedence.
+    monkeypatch.setenv("VIBE_CUSTOM_CONSOLE_URL", "https://console.corp.internal")
+    assert not provider.prefers_oidc_for("https://api.mistral.ai/v1")
+    pinned = await provider.resolve(
+        PlatformCredentialTarget(base_url="https://api.mistral.ai/v1")
+    )
+    assert isinstance(pinned, PlatformCredentialSnapshot)
+    assert pinned.kind == "api_key"
+    assert pinned.headers == {"Authorization": "Bearer leftover-shell-key"}
+
+
+@pytest.mark.asyncio
+async def test_extension_explicit_oidc_does_not_fall_back_to_leftover_key_when_oidc_missing(
+    monkeypatch,
+):
+    """Once migrated (explicit persisted OIDC on public SaaS), missing/expired
+    OIDC tokens return ``reauthentication_required`` instead of silently falling
+    back to a leftover shell or unremovable API key.
+    """
+    monkeypatch.delenv("VIBE_EXTENSION_KEY_FALLBACK", raising=False)
+    monkeypatch.delenv(AUTH_MECHANISM_ENV_VAR, raising=False)
+    monkeypatch.delenv("VIBE_CUSTOM_CONSOLE_URL", raising=False)
+    write_persisted_auth_mechanism(
+        AuthMechanism.OIDC, source=AuthMechanismSource.EXPLICIT
+    )
+    monkeypatch.setenv("MISTRAL_API_KEY", "leftover-shell-key")
+    monkeypatch.setenv("VIBE_TEST_DISABLE_KEYRING", "1")
+
+    provider = _select("vscode")
+    assert isinstance(provider, ExtensionCredentialProvider)
+    resolved = await provider.resolve(
+        PlatformCredentialTarget(base_url="https://api.mistral.ai/v1")
+    )
+    assert resolved == PlatformCredentialRequired(reason="reauthentication_required")
+
+
+def test_connection_credential_selection_rebinds_and_caches_for_vscode(monkeypatch):
+    """A ``vscode`` connection caches its ``ExtensionCredentialProvider``,
+    exposes its OIDC principals, and resets its cached provider on
+    ``select_mechanism`` while Electron Desktop still ignores it.
+    """
+    monkeypatch.delenv("VIBE_EXTENSION_KEY_FALLBACK", raising=False)
+    _signed_in_cli(monkeypatch)
+    selection = ConnectionCredentialSelection(
+        client=_client("vscode"), connection=None, tenants=OidcTenantResolver()
+    )
+    first = selection("MISTRAL_API_KEY")
+    second = selection("MISTRAL_API_KEY")
+    assert isinstance(first, ExtensionCredentialProvider)
+    assert second is first
+    assert selection.known_cli_oidc_principals()
+
+    assert selection.select_mechanism(AuthMechanism.OIDC) is AuthMechanism.OIDC
+    third = selection("MISTRAL_API_KEY")
+    assert isinstance(third, ExtensionCredentialProvider)
+    assert third is not first
+
+    # Rebinding on logout also drops the cached ExtensionCredentialProvider.
+    assert selection.rebind_cli_mechanism() is None
+    fourth = selection("MISTRAL_API_KEY")
+    assert isinstance(fourth, ExtensionCredentialProvider)
+    assert fourth is not third
+
+    # Explicit environ={} never inherits ambient VIBE_EXTENSION_KEY_FALLBACK.
+    monkeypatch.setenv("VIBE_EXTENSION_KEY_FALLBACK", "true")
+    from vibe.app_server._credential_selection import is_vscode_extension_connection
+
+    assert not is_vscode_extension_connection(_client("desktop"), environ={})
+    assert is_vscode_extension_connection(
+        _client("desktop"), environ={"VIBE_EXTENSION_KEY_FALLBACK": "true"}
+    )
+    monkeypatch.delenv("VIBE_EXTENSION_KEY_FALLBACK", raising=False)
+
+    # Electron Desktop remains completely unaffected.
+    desktop = ConnectionCredentialSelection(
+        client=_client("desktop"), connection=None, tenants=OidcTenantResolver()
+    )
+    assert desktop.select_mechanism(AuthMechanism.OIDC) is None
+    assert isinstance(desktop("MISTRAL_API_KEY"), DesktopCredentialUnavailable)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("entrypoint", "fallback_env"), [("vscode", None), ("desktop", "true")]
+)
+async def test_extension_oidc_precedence_is_bound_at_init_and_rebinds_only_explicitly(
+    monkeypatch, entrypoint: AgentEntrypoint, fallback_env: str | None
+):
+    """VS Code extension OIDC-first precedence is bound once at connection /
+    provider construction:
+    1. A connection initialized on API-key precedence (no explicit OIDC) is not
+       flipped mid-session when another process writes explicit ``oidc`` to
+       ``auth_mechanism.json`` — even before its first provider lookup.
+    2. Conversely, a connection initialized on explicit OIDC is not flipped
+       mid-session when another process writes ``api_key`` to
+       ``auth_mechanism.json``.
+    3. Explicit ``select_mechanism(OIDC)``, ``select_mechanism(API_KEY)``, and
+       ``rebind_cli_mechanism(...)`` on the connection rebind immediately.
+    """
+    from vibe.setup.auth._auth_mechanism import ResolvedAuthMechanism
+
+    if fallback_env is None:
+        monkeypatch.delenv("VIBE_EXTENSION_KEY_FALLBACK", raising=False)
+    else:
+        monkeypatch.setenv("VIBE_EXTENSION_KEY_FALLBACK", fallback_env)
+    monkeypatch.delenv(AUTH_MECHANISM_ENV_VAR, raising=False)
+    monkeypatch.delenv("VIBE_CUSTOM_CONSOLE_URL", raising=False)
+
+    _signed_in_cli(monkeypatch)
+    monkeypatch.setenv("MISTRAL_API_KEY", "vscode-api-key")
+    target = PlatformCredentialTarget(base_url="https://api.mistral.ai/v1")
+
+    # 1. Initialized on API-key precedence (inferred / non-explicit OIDC or API key).
+    write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+    api_key_selection = ConnectionCredentialSelection(
+        client=_client(entrypoint), connection=None, tenants=OidcTenantResolver()
+    )
+    # Another CLI process signs into OIDC and persists explicit "oidc" before
+    # the open VS Code connection even resolves its first credential.
+    write_persisted_auth_mechanism(
+        AuthMechanism.OIDC, source=AuthMechanismSource.EXPLICIT
+    )
+    api_key_provider = api_key_selection("MISTRAL_API_KEY")
+    assert isinstance(api_key_provider, ExtensionCredentialProvider)
+    assert not api_key_provider.prefers_oidc_for(target.base_url)
+    resolved_key = await api_key_provider.resolve(target)
+    assert isinstance(resolved_key, PlatformCredentialSnapshot)
+    assert resolved_key.kind == "api_key"
+    assert resolved_key.headers == {"Authorization": "Bearer vscode-api-key"}
+    api_key_telemetry = api_key_provider.auth_telemetry()
+    assert api_key_telemetry is not None
+    assert api_key_telemetry.auth_mechanism == "api_key"
+
+    # 2. Initialized on explicit OIDC; another process writes "api_key".
+    oidc_selection = ConnectionCredentialSelection(
+        client=_client(entrypoint), connection=None, tenants=OidcTenantResolver()
+    )
+    oidc_provider = oidc_selection("MISTRAL_API_KEY")
+    assert isinstance(oidc_provider, ExtensionCredentialProvider)
+    assert oidc_provider.prefers_oidc_for(target.base_url)
+
+    write_persisted_auth_mechanism(
+        AuthMechanism.API_KEY, source=AuthMechanismSource.EXPLICIT
+    )
+    assert oidc_provider.prefers_oidc_for(target.base_url)
+    resolved_oidc = await oidc_provider.resolve(target)
+    assert isinstance(resolved_oidc, PlatformCredentialSnapshot)
+    assert resolved_oidc.kind == "oidc_id_token"
+    assert resolved_oidc.headers["Authorization"] == "Bearer cli-id-token"
+    oidc_telemetry = oidc_provider.auth_telemetry()
+    assert oidc_telemetry is not None
+    assert oidc_telemetry.auth_mechanism == "oidc"
+
+    # 3a. Explicit select_mechanism(OIDC) on the API-key connection rebinds
+    # immediately — even while auth_mechanism.json holds "api_key".
+    assert api_key_selection.select_mechanism(AuthMechanism.OIDC) is AuthMechanism.OIDC
+    rebound_oidc = api_key_selection("MISTRAL_API_KEY")
+    assert isinstance(rebound_oidc, ExtensionCredentialProvider)
+    assert rebound_oidc is not api_key_provider
+    assert rebound_oidc.prefers_oidc_for(target.base_url)
+    resolved_after_oidc = await rebound_oidc.resolve(target)
+    assert isinstance(resolved_after_oidc, PlatformCredentialSnapshot)
+    assert resolved_after_oidc.kind == "oidc_id_token"
+
+    # 3b. Explicit select_mechanism(API_KEY) on the OIDC connection rebinds
+    # immediately — even before auth_mechanism.json is updated on disk.
+    write_persisted_auth_mechanism(
+        AuthMechanism.OIDC, source=AuthMechanismSource.EXPLICIT
+    )
+    assert (
+        oidc_selection.select_mechanism(AuthMechanism.API_KEY) is AuthMechanism.API_KEY
+    )
+    rebound_key = oidc_selection("MISTRAL_API_KEY")
+    assert isinstance(rebound_key, ExtensionCredentialProvider)
+    assert rebound_key is not oidc_provider
+    assert not rebound_key.prefers_oidc_for(target.base_url)
+    resolved_after_key = await rebound_key.resolve(target)
+    assert isinstance(resolved_after_key, PlatformCredentialSnapshot)
+    assert resolved_after_key.kind == "api_key"
+    assert resolved_after_key.headers == {"Authorization": "Bearer vscode-api-key"}
+
+    # 3c. Explicit rebind_cli_mechanism (e.g., setup/logout post-logout binding)
+    # switches an OIDC-preferring connection off OIDC immediately, while
+    # rebind_cli_mechanism() with no argument re-reads the current persisted state.
+    assert rebound_oidc.prefers_oidc_for(target.base_url)
+    assert (
+        api_key_selection.rebind_cli_mechanism(
+            ResolvedAuthMechanism(
+                mechanism=AuthMechanism.OIDC, source=AuthMechanismSource.DEFAULT
+            )
+        )
+        is None
+    )
+    after_logout = api_key_selection("MISTRAL_API_KEY")
+    assert isinstance(after_logout, ExtensionCredentialProvider)
+    assert not after_logout.prefers_oidc_for(target.base_url)
+    resolved_after_logout = await after_logout.resolve(target)
+    assert isinstance(resolved_after_logout, PlatformCredentialSnapshot)
+    assert resolved_after_logout.kind == "api_key"
+
+    # With explicit OIDC on disk, rebind_cli_mechanism() without args picks it up.
+    assert api_key_selection.rebind_cli_mechanism() is None
+    rebound_from_disk = api_key_selection("MISTRAL_API_KEY")
+    assert isinstance(rebound_from_disk, ExtensionCredentialProvider)
+    assert rebound_from_disk.prefers_oidc_for(target.base_url)

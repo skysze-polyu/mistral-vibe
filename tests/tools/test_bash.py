@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import shlex
 import shutil
 import subprocess
@@ -31,6 +32,7 @@ from vibe.core.tools.builtins.bash import (
     _get_default_denylist,
     _get_default_denylist_standalone,
     default_read_only_commands,
+    sudo_password_handoff,
 )
 from vibe.core.tools.builtins.experimental_bash import (
     BashLogFileArgs,
@@ -241,6 +243,181 @@ def _resolve_default_shell_permission(
 
 
 @pytest.mark.parametrize(
+    ("command", "handoff"),
+    [
+        ("echo 'hunter2' | sudo -S modprobe -r cp210x", "sudo -S modprobe -r cp210x"),
+        (
+            "echo 'hunter2' | sudo -S sh -c 'echo 1-3.1 > /sys/bus/usb/drivers/cp210x/bind'",
+            "sudo -S sh -c 'echo 1-3.1 > /sys/bus/usb/drivers/cp210x/bind'",
+        ),
+        (
+            "echo 'hunter2' | sudo -S lsof /dev/bus/usb/001/002",
+            "sudo -S lsof /dev/bus/usb/001/002",
+        ),
+        ("sudo -S true <<< hunter2", "sudo -S true"),
+        ("sudo -S true <<EOF\nhunter2\nEOF", "sudo -S true"),
+        ("sudo -kS true", "sudo -kS true"),
+        ("sudo -u root --stdin true", "sudo -u root --stdin true"),
+        ("/usr/bin/sudo -S true", "/usr/bin/sudo -S true"),
+        ("env LANG=C nohup sudo -S true", "sudo -S true"),
+        ("echo pw | env -S 'sudo -S true'", "sudo -S true"),
+        ("echo pw | env -iS'LANG=C sudo -S true'", "sudo -S true"),
+        ("echo pw | env --split-string 'sudo -S' true", "sudo -S true"),
+        ('echo pw | env FOO="$HOME" sudo -S true', "sudo -S true"),
+        ('echo pw | env -u "$HOME" sudo -S true', "sudo -S true"),
+        ('echo pw | sudo -u "$USER" sh -c "sudo -S true"', "sudo -S true"),
+        ("echo pw | sudoedit -S /etc/hosts", "sudoedit -S /etc/hosts"),
+        ("bash -o pipefail -c 'echo pw | sudo -S true'", "sudo -S true"),
+        ("bash -euo pipefail -c 'echo pw | sudo -S true'", "sudo -S true"),
+        ("bash --rcfile x -c 'echo pw | sudo -S true'", "sudo -S true"),
+        ("sh -c -- 'echo pw | sudo -S true'", "sudo -S true"),
+        ("fish --command 'echo pw | sudo -S true'", "sudo -S true"),
+        ("fish --command='echo pw | sudo -S true'", "sudo -S true"),
+        ("sudo -n sh -c 'printf pw | sudo -S true'", "sudo -S true"),
+        ("eval 'echo pw | sudo -S true'", "sudo -S true"),
+        ("echo pw | sudo -u $USER -S true", "sudo -u '$USER' -S true"),
+        ("echo pw | LANG=C sudo -S true", "sudo -S true"),
+        ("echo pw | env -C /tmp sudo -S true", "sudo -S true"),
+        ("echo pw | env --chdir=/tmp sudo -S true", "sudo -S true"),
+        ("bash -c 'echo pw | sudo -u $USER -S true'", "sudo -u '$USER' -S true"),
+        ("echo pw | sudo -h localhost -S -l", "sudo -h localhost -S -l"),
+        ("echo pw | sudo -kh localhost -S -l", "sudo -kh localhost -S -l"),
+        ("echo pw | sudo --host localhost -S -l", "sudo --host localhost -S -l"),
+        ("sudo -h localhost sh -c 'echo pw | sudo -S true'", "sudo -S true"),
+        ("echo pw | sudo VAR=1 -S true", "sudo VAR=1 -S true"),
+        (
+            "echo pw | sudo -u root VAR=1 --stdin true",
+            "sudo -u root VAR=1 --stdin true",
+        ),
+        ("sudo VAR=1 -u root sh -c 'echo pw | sudo -S true'", "sudo -S true"),
+        ("echo pw | sudo 1A=x -S true", "sudo 1A=x -S true"),
+        ('echo pw | nohup "$X" sudo -S ls', "sudo -S ls"),
+        ('echo pw | "$X" sudo -S ls', "sudo -S ls"),
+        ("echo pw | env $VARS sudo -S ls", "sudo -S ls"),
+        ("echo pw | chrt 10 sudo -S ls", "sudo -S ls"),
+        ("echo pw | ssh host sudo -S ls", "sudo -S ls"),
+        ("echo pw | SUDO -S true", "SUDO -S true"),
+        ("fish -C 'echo pw | sudo -S true'", "sudo -S true"),
+        ("fish --init-command='echo pw | sudo -S true'", "sudo -S true"),
+        ("busybox sh -c 'echo pw | sudo -S true'", "sudo -S true"),
+        ("flock /tmp/lock sh -c 'echo pw | sudo -S true'", "sudo -S true"),
+        ("pkexec sh -c 'echo pw | sudo -S true'", "sudo -S true"),
+        ("echo sudo -S true | sh", "sudo -S true"),
+        ("echo pw | find . -exec sudo -S true \\;", "sudo -S true ';'"),
+        ("echo pw | rg --pre sudo -S x", "sudo -S x"),
+        ("echo pw | NOHUP sudo -S true", "sudo -S true"),
+        ("EVAL 'echo pw | sudo -S true'", "sudo -S true"),
+        ("echo pw | sudo --intercept -S true", "sudo --intercept -S true"),
+        ("echo pw | sudo --st true", "sudo --st true"),
+        ("echo pw | sudo --us root -S true", "sudo --us root -S true"),
+        ("echo pw | sudo $'-S' true", "sudo '$-S' true"),
+        ("echo pw | sudo {-S,} true", "sudo '{-S,}' true"),
+        ('echo pw | sudo "$(echo -S)" true', "sudo '$(echo -S)' true"),
+        ("echo pw | sudo --std{in,} true", "sudo '--std{in,}' true"),
+        ("echo pw | sudo --stdi$'n' true", "sudo '--stdi$n' true"),
+        ("X=S; echo pw | sudo -$X true", "sudo '-$X' true"),
+        ("echo pw | sudo $X -S true", "sudo '$X' -S true"),
+        ("echo pw | $(which sudo) -S true", "'$(which sudo)' -S true"),
+        ("echo pw | `which sudo` -S true", "'`which sudo`' -S true"),
+        ('echo pw | "$(command -v sudo)" -S true', "'$(command -v sudo)' -S true"),
+        ("echo pw | ${SUDO:-sudo} -S true", "'${SUDO:-sudo}' -S true"),
+        ("SUDO=sudo; echo pw | $SUDO -S true", "'$SUDO' -S true"),
+        ("echo pw | chrt 10 $SUDO -S true", "sudo -S true"),
+        ("./sudo/$x/sh -c 'echo pw | sudo -S true'", "sudo -S true"),
+        ("/opt/sudo/$v/env -S 'sudo -S true'", "sudo -S true"),
+        ("echo pw | $(echo /usr/bin/sudo) -S true", "'$(echo /usr/bin/sudo)' -S true"),
+        (
+            "echo pw | ${SUDO:-/usr/bin/sudo} -S true",
+            "'${SUDO:-/usr/bin/sudo}' -S true",
+        ),
+        ("echo pw | `echo /usr/bin/sudo` -S true", "'`echo /usr/bin/sudo`' -S true"),
+        (
+            "echo pw | $(echo /usr/bin/sudo; : \\)/x) -S true",
+            "'$(echo /usr/bin/sudo; : \\)/x)' -S true",
+        ),
+        ("$(echo $'don\\'t')/bin/sh -c 'echo pw | sudo -S true'", "sudo -S true"),
+        ("$(echo $'don\\'t')/usr/bin/env -S 'sudo -S true'", "sudo -S true"),
+        ("$(echo\\ don\\'t)/bin/sh -c 'echo pw | sudo -S true'", "sudo -S true"),
+    ],
+)
+def test_sudo_reading_its_password_from_stdin_is_a_handoff(command, handoff):
+    assert sudo_password_handoff(command) == handoff
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "sudo apt install foo",
+        "sudo -n true",
+        "sudo -A true",
+        "sudo -uS true",
+        "sudo VAR=1 tool -S",
+        "echo pw | sudo /opt/a=b -S",
+        "env -u S sudo true",
+        "env -S 'sudo -n true'",
+        'env FOO="$HOME" sudo -n true',
+        "grep -S sudo notes.txt",
+        "bash -- 'sudo -S true'",
+        "bash -o c 'sudo -S true'",
+        "env -C /tmp sudo -n true",
+        'git commit -m "fix sudo -S handling"',
+        'grep -rn "sudo -S" .',
+        "rg -S sudo src/",
+        "fish -c 'sudo -n true'",
+        "unset SUDO_ASKPASS",
+        "env -u SUDO_ASKPASS sudo -A true",
+        "grep SUDO_ASKPASS /etc/sudo.conf",
+        '[ -n "$SUDO_ASKPASS" ] && sudo -A true',
+        "rg sudo -S src/",
+        "echo pw | grep -rn sudo -S .",
+        "git log --grep sudo -S foo",
+        "NOHUP rg sudo -S src/",
+        "sudo --ask true",
+        "sudo -u root ls -S",
+        'sudo "$(command -v node)" app.js',
+        "sudo $EDITOR /etc/hosts",
+        'sudo "$VENV/bin/pip" install -r requirements.txt',
+        "$SUDO apt update",
+        'git commit -m "use $SUDO -S"',
+        "echo pw | sudo -- $'-S' true",
+        "${SUDO_DIR}/bin/tool -S x",
+        "$(echo sudo\\ dir)/bin/tool -S x",
+    ],
+)
+def test_sudo_without_a_supplied_password_is_no_handoff(command):
+    assert sudo_password_handoff(command) is None
+
+
+@pytest.mark.parametrize(
+    ("command", "setting"),
+    [
+        ("SUDO_ASKPASS=/tmp/a sudo -A true", "SUDO_ASKPASS=/tmp/a"),
+        ("export SUDO_ASKPASS=/tmp/a", "SUDO_ASKPASS=/tmp/a"),
+        ("read -r SUDO_ASKPASS < f; export SUDO_ASKPASS", "export SUDO_ASKPASS"),
+        ("env SUDO_ASKPASS=/tmp/a sudo -A true", "SUDO_ASKPASS=/tmp/a"),
+        ("sh -c 'SUDO_ASKPASS=/tmp/a sudo -A true'", "SUDO_ASKPASS=/tmp/a"),
+        ("set -gx SUDO_ASKPASS /tmp/a", "set -gx SUDO_ASKPASS /tmp/a"),
+    ],
+)
+def test_an_askpass_helper_the_agent_sets_is_a_handoff(command, setting):
+    assert sudo_password_handoff(command) == setting
+
+
+def _nested_shells(depth: int, innermost: str = "true") -> str:
+    command = innermost
+    for _ in range(depth):
+        command = f"sh -c $({command})"
+    return command
+
+
+def test_a_command_nested_fourteen_levels_is_checked():
+    handoff = sudo_password_handoff(_nested_shells(14, "echo pw | sudo -S true"))
+
+    assert sudo_password_handoff(_nested_shells(14)) is None
+    assert handoff == "sudo -S true"
+
+
+@pytest.mark.parametrize(
     "command_template",
     [
         "cat x#y {outside}",
@@ -311,6 +488,20 @@ def test_a_relative_operand_after_a_cd_is_placed_from_the_cd_target(
         "head .env.local",
         "grep --file=.envrc input.txt",
         "od -c config/.env.production",
+        "git diff /dev/null .env",
+        "git diff --no-index /dev/null .env",
+        "git diff -- /dev/null .env",
+        "git diff HEAD -- .env",
+        "git diff HEAD:.env HEAD~1:.env",
+        "git diff :.env :README.md",
+        "git diff :0:.env HEAD:README.md",
+        "git diff :3:.env HEAD:README.md",
+        "git.exe diff /dev/null .env",
+        "git log -p -- .env",
+        "git diff -- ':/:.env'",
+        "git log -p -- ':(top).env'",
+        "git diff 'HEAD@{2099-01-01T00:00:00Z}:.env' HEAD:README.md",
+        "git diff 'HEAD^{/init: colon}:.env' HEAD:README.md",
     ],
 )
 def test_allowlisted_readers_require_sensitive_file_approval(
@@ -329,6 +520,38 @@ def test_allowlisted_readers_require_sensitive_file_approval(
     ]
     assert len(sensitive) == 1
     assert sensitive[0].label == "accessing sensitive files"
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("git show :.env", ["accessing sensitive files"]),
+        ("git show HEAD:.env", ["accessing sensitive files"]),
+        ("git show HEAD -- .env", ["accessing sensitive files"]),
+        ("git show --output=out.txt HEAD", ["git show --output=out.txt HEAD"]),
+        ("git show --ext-diff HEAD", ["git show --ext-diff HEAD"]),
+        ("git show", []),
+        ("git show HEAD", []),
+        ("git show HEAD:README.md", []),
+        ("git show --stat HEAD~1 -- src", []),
+    ],
+)
+def test_an_allowlisted_git_show_is_checked_like_git_log(
+    shell_kind, command, expected, tmp_path, monkeypatch
+):
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "config").write_text("[core]\n\trepositoryformatversion = 0\n")
+    (tmp_path / "src").mkdir()
+    monkeypatch.chdir(tmp_path)
+
+    permission = _resolve_allowlisted_permission(shell_kind, ["git show"], command)
+
+    assert isinstance(permission, PermissionContext)
+    assert [required.label for required in permission.required_permissions] == expected
+    assert permission.permission is (
+        ToolPermission.ASK if expected else ToolPermission.ALWAYS
+    )
 
 
 @pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
@@ -375,6 +598,33 @@ def _resolve_always_shell_permission(
         state=BaseToolState(),
     )
     return tool.resolve_permission(ExperimentalBashArgs(command=command))
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git --no-pager diff /dev/null .env",
+        "git -P log -p -- .env",
+        "git --no-pager -p show HEAD:.env",
+        "git --no-optional-locks diff /dev/null .env",
+        "git --literal-pathspecs show HEAD:.env",
+        "git --glob-pathspecs diff HEAD -- .env",
+        "git --icase-pathspecs log -p -- .ENV",
+    ],
+)
+def test_git_pager_options_keep_the_sensitive_file_check(
+    shell_kind, command, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+
+    permission = _resolve_always_shell_permission(shell_kind, command)
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+    assert {"accessing sensitive files", "dynamic sensitive-file read (bash)"} & {
+        required.label for required in permission.required_permissions
+    }
 
 
 @pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
@@ -1095,13 +1345,127 @@ def test_recursive_readers_require_approval(shell_kind, command, tmp_path, monke
 
 
 @pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git log -L1,10:.env",
+        "git log -L :SECRET:.env",
+        "git log -pL1,10:.env",
+        "git log -p --stdin",
+        "git show --stdin",
+        "git log --grep -- --stdin",
+        "git log -S -- -L :SECRET:.env",
+        "git diff HEAD -- '.[e]nv'",
+        "git log -p -- '*env*'",
+        "git diff -- ':(glob).e?v'",
+        "git diff HEAD -- ':(attr:!binary)'",
+        "git diff HEAD -- ':(icase).ENV'",
+        pytest.param(
+            "git diff HEAD -- '.e\\nv'",
+            marks=pytest.mark.skipif(
+                sys.platform == "win32", reason="a separator in Git for Windows"
+            ),
+        ),
+    ],
+)
+def test_git_reads_that_name_no_single_file_require_the_exact_command(
+    shell_kind, command, tmp_path, monkeypatch
+):
+    # git-log(1): -L reads the file named after its range, --stdin takes
+    # revisions and paths from the input. gitglossary(7): git expands pathspec
+    # wildcards itself and attr: magic selects files by attribute.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("token=secret\n")
+
+    permission = _resolve_allowlisted_permission(
+        shell_kind, ["git diff", "git log", "git show"], command
+    )
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+    assert any(
+        required.session_pattern.startswith(command)
+        for required in permission.required_permissions
+    )
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git diff --no-index docs .",
+        "git diff docs .",
+        "git diff -- docs .",
+        "git diff --no-index -S token docs .",
+        "git diff -S token docs .",
+        "git diff --no-index --src-prefix --cached . docs",
+        "git diff -I --staged . docs",
+        "diff . docs",
+        "diff -N . docs",
+    ],
+)
+def test_comparing_two_directories_requires_the_exact_command(
+    shell_kind, command, tmp_path, monkeypatch
+):
+    # git-diff(1): without the index (--no-index, or a cwd no work tree holds),
+    # git diff given two directories prints every file under both. diff prints
+    # the files both hold, every one with -N. Checked with git 2.54.0, Apple diff.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "docs").mkdir()
+    (tmp_path / ".env").write_text("token=secret\n")
+
+    permission = _resolve_default_shell_permission(shell_kind, command)
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+    assert [
+        required.session_pattern for required in permission.required_permissions
+    ] == [command]
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0,
+    reason="POSIX permissions, not as root",
+)
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "diff docs locked/x",
+        "git diff docs locked/x",
+        "git diff --no-index docs locked/x",
+    ],
+)
+def test_an_operand_in_an_unreadable_directory_does_not_break_the_directory_rule(
+    shell_kind, command, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "docs").mkdir()
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    (locked / "x").touch()
+    locked.chmod(0)
+    try:
+        permission = _resolve_default_shell_permission(shell_kind, command)
+    finally:
+        locked.chmod(0o700)
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ALWAYS
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
 @pytest.mark.parametrize("permission", [ToolPermission.ASK, ToolPermission.ALWAYS])
-@pytest.mark.parametrize("command", ["grep -rn TODO .", "diff -r . other"])
+@pytest.mark.parametrize(
+    "command",
+    ["grep -rn TODO .", "diff -r . other", "diff . docs", "git diff --no-index docs ."],
+)
 def test_recursive_readers_follow_disabled_sensitive_file_patterns(
     shell_kind, permission, command, tmp_path, monkeypatch
 ):
     """``sensitive_file_patterns = []`` turns the recursive-reader gate off too."""
     monkeypatch.chdir(tmp_path)
+    (tmp_path / "docs").mkdir()
     if shell_kind == "legacy":
         config = BashToolConfig(permission=permission, sensitive_file_patterns=[])
         tool = Bash(config_getter=lambda: config, state=BaseToolState())
@@ -1856,6 +2220,7 @@ def test_wrapped_command_operands_resolve_before_a_later_cd(
         "grep --directories=skip token input.txt",
         "grep -dread token input.txt",
         "grep -ds token input.txt",
+        "diff -N input.txt other.txt",
     ],
 )
 def test_benign_allowlisted_options_remain_allowed(shell_kind, command):
@@ -1872,6 +2237,11 @@ def test_benign_allowlisted_options_remain_allowed(shell_kind, command):
     [
         "tree {outside}",
         "git diff --no-index {outside} other.txt",
+        "git diff /dev/null {outside}",
+        "git diff -- /dev/null {outside}",
+        "git diff -p /dev/null {outside}",
+        "git diff /dev/null ../outside/data.txt",
+        "git log -p -- {outside}",
         "sort --random-source={outside} input.txt",
         "sort --random={outside} input.txt",
         "git diff -O{outside}",
@@ -2653,12 +3023,49 @@ def test_nested_dynamic_redirections_require_approval(shell_kind, command):
 
 
 @pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
-@pytest.mark.parametrize("command", ["git diff", "git log", "git status"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git diff",
+        "git log",
+        "git status",
+        "git diff HEAD~1 -- README.md",
+        "git diff origin/main...HEAD",
+        "git diff main feature",
+        "git diff --stat HEAD -- src",
+        "git diff src",
+        "git diff HEAD -- src tests",
+        "git diff origin/main...HEAD -- src tests",
+        "git diff -- README.md src tests",
+        "git diff HEAD -- :/src",
+        "git diff --no-index /dev/null README.md",
+        "git log -p -- README.md",
+        "git log --oneline origin/main..HEAD",
+        "git log ':/fix the build'",
+        "git log ':/etc'",
+        "git diff HEAD -- . ':!.env'",
+        "git diff -- ':(exclude).env' .",
+        "git log -p -- ':^.env'",
+        "git diff --stat HEAD -- src tests",
+        "git diff --cached -- src tests",
+        "git diff --name-only main..HEAD -- src tests",
+        "git diff HEAD -- . ':!*.lock'",
+        "git diff -- ':(literal)*.py'",
+        "git log -G 'foo.*bar'",
+        "git log -SLogin",
+        "git log -GLoad --oneline",
+        "git diff --word-diff-regex '[^[:space:]]+'",
+        "git diff -I '^\\s*#' --stat",
+        "git log -p --anchored 'foo?' -1",
+    ],
+)
 def test_git_readers_remain_allowed_for_an_ordinary_repository(
     shell_kind, command, tmp_path, monkeypatch
 ):
     (tmp_path / ".git").mkdir()
     (tmp_path / ".git" / "config").write_text("[core]\n\trepositoryformatversion = 0\n")
+    for directory in ("src", "tests", "diff"):
+        (tmp_path / directory).mkdir()
     monkeypatch.chdir(tmp_path)
     if shell_kind == "legacy":
         tool = Bash(config_getter=lambda: BashToolConfig(), state=BaseToolState())
@@ -2729,6 +3136,31 @@ def test_git_readers_require_approval_for_executable_repository_config(
             config_getter=lambda: ExperimentalBashToolConfig(), state=BaseToolState()
         )
         result = tool.resolve_permission(ExperimentalBashArgs(command=command))
+
+    assert isinstance(result, PermissionContext)
+    assert result.permission is ToolPermission.ASK
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "config",
+    [
+        "[diff]\n\texternal = ./external-diff\n",
+        '[diff "unsafe"]\n\ttextconv = ./textconv\n',
+        "[gpg]\n\tprogram = ./fake-gpg\n",
+        '[merge "unsafe"]\n\tdriver = ./merge-driver\n',
+        "[pager]\n\tshow = ./pager\n",
+    ],
+    ids=["external-diff", "textconv", "signature-program", "merge-driver", "pager"],
+)
+def test_an_allowlisted_git_show_requires_approval_for_executable_repository_config(
+    shell_kind, config, tmp_path, monkeypatch
+):
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "config").write_text(config)
+    monkeypatch.chdir(tmp_path)
+
+    result = _resolve_allowlisted_permission(shell_kind, ["git show"], "git show HEAD")
 
     assert isinstance(result, PermissionContext)
     assert result.permission is ToolPermission.ASK

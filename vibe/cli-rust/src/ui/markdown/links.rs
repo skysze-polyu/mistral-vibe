@@ -8,7 +8,6 @@ use unicode_width::UnicodeWidthStr;
 
 use super::Sc;
 use crate::selection::Fold;
-use crate::ui::theme;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkKind {
@@ -66,7 +65,7 @@ pub struct LinkedLines {
     lines: Vec<Line<'static>>,
     runs: Vec<Vec<Run>>,
     targets: Vec<Target>,
-    /// Per line: whether it continues the wrapped line above it.
+    /// Per line: how it ties to the line above (wrap continuation, indented break, code block line).
     folds: Vec<Option<Fold>>,
     /// Sorted indexes of the blank lines pushed as spacing, which a copy skips.
     gaps: Vec<usize>,
@@ -113,7 +112,7 @@ impl LinkedLines {
         self.push(Line::from(""));
     }
 
-    /// Push `line`, continuing the wrapped line above when `fold` is set.
+    /// Push `line`, tied to the line above by `fold` when set.
     pub fn push_folded(&mut self, line: Line<'static>, fold: Option<Fold>) {
         self.lines.push(line);
         self.runs.push(Vec::new());
@@ -301,9 +300,7 @@ impl Link {
                 crate::ui::list_hover::paint_button(buffer, Rect::new(x, y, w, 1));
                 continue;
             }
-            for x in x..x + w {
-                buffer[(x, y)].set_style(theme::link_hover_style());
-            }
+            crate::ui::list_hover::paint_link(buffer, Rect::new(x, y, w, 1));
         }
     }
 }

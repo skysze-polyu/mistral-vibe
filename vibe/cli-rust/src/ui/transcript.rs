@@ -7,8 +7,10 @@ mod difflib;
 mod document;
 mod entry;
 mod layout;
+mod line_rows;
 mod outline;
 mod paint;
+mod placement;
 mod preview;
 mod search_highlight;
 mod session_cursor;
@@ -21,6 +23,7 @@ pub use diff::{gutter_width, language, occurrences, render_edit_diff, DiffOccurr
 pub use difflib::{unified_diff, Hunk};
 
 pub(crate) use document::selection_slice;
+pub(crate) use line_rows::line_rows;
 pub use outline::{fold_target_at, FoldTarget, Outline};
 pub use preview::{draw_tail, Shown, Tail};
 
@@ -59,12 +62,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect, tail: u16) -> Option<i32> 
     let selected = app.queue.selected.clone();
     let rewind = app.rewind.entry_id.clone();
     let raw = app.view.raw;
-    let selected_table = app
-        .selection
-        .region
-        .as_ref()
-        .and_then(|selection| selection.table_cell.as_ref())
-        .map(|selection| (selection.key.clone(), selection.head_offset()));
+    let selected_table = table_cells::SelectedCell::of(app);
     let banner = banner(app, content_w, app.view.transcript.is_empty());
     let details = layout::DetailsContext::of(app);
     let cursor = session_cursor::Cursor::of(app);

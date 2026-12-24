@@ -38,13 +38,14 @@ if TYPE_CHECKING:
     from vibe.app_server._session_api_commands import RequestTransport
     from vibe.config_values import ThinkingLevel
     from vibe.core.config import ModelConfig, ProviderConfig, VibeConfigSchema
+    from vibe.core.llm.completion import UtilityCompletionBackend
     from vibe.core.llm.utility_credentials import UtilityCredentials
     from vibe.core.telemetry.send import TelemetryClient
     from vibe.core.telemetry.types import LaunchContext
 
-# Only interactive clients show titles: the terminal, Desktop, and the VS Code
-# extension's ACP surface, whose sessions list renders them.
-_TITLED_ENTRYPOINTS = frozenset({"cli", "desktop", "acp"})
+# Only interactive clients show titles: the terminal, Desktop, VS Code, and
+# ACP editor surfaces, whose sessions lists render them.
+_TITLED_ENTRYPOINTS = frozenset({"cli", "desktop", "acp", "vscode"})
 _DISABLE_ENV_VAR = "VIBE_TEST_DISABLE_AUTO_TITLE"
 
 
@@ -82,6 +83,7 @@ def title_completion(
     telemetry: TelemetryClient | None,
     launch_context: Callable[[], LaunchContext | None],
     http_transport_pool: object | None = None,
+    completion_backend: UtilityCompletionBackend | None = None,
 ) -> TitleCompletion:
     """The title call of one Session, through ``run_utility_completion``.
 
@@ -112,6 +114,7 @@ def title_completion(
             use_model_temperature=True,
             thinking=thinking,
             http_transport_pool=http_transport_pool,
+            completion_backend=completion_backend,
         )
 
     return complete

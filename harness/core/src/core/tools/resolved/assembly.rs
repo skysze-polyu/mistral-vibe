@@ -278,14 +278,10 @@ pub(crate) fn builtin_direct_tools(config: &HarnessConfig) -> Vec<ToolDefinition
                 parameters: tool.descriptor.input_schema,
             }),
     );
-    if let Some(spec) = skills::direct_tool(
-        config.settings.tools.skills,
-        config.skills(),
-        config.settings.context.catalogs,
-    ) {
+    if let Some(spec) = skills::direct_tool(config) {
         tools.push(ToolDefinition {
             name: spec.name.direct_name().to_string(),
-            description: spec.description.to_string(),
+            description: spec.description,
             parameters: spec.input_schema,
         });
     }
@@ -848,11 +844,44 @@ Example:
         );
         assert!(
             child.contains(
-                "<guidance>Tools to create and coordinate independent agents.</guidance>"
+                "<guidance>Message existing agents in this Session Tree. You cannot start child agents.</guidance>"
             ),
             "{child}"
         );
         assert!(!child.contains("spawn:"), "{child}");
+    }
+
+    #[test]
+    fn restored_depth_limited_spawning_agent_suppresses_positive_spawn_search_guidance() {
+        let mut restored = config();
+        restored.settings.tools.subagents = serde_json::from_value(json!({
+            "mode": "enabled",
+            "operations": ["list_configs", "list", "spawn", "send_message", "interrupt"],
+            "concurrent_child_turn_limit": 4,
+            "max_depth": 1,
+            "current_depth": 1,
+        }))
+        .expect("restored depth-limited subagents config is valid");
+
+        let result = search(
+            &restored,
+            SearchRequest {
+                mode: SearchMode::BestMatch,
+                query: Some("agents".to_string()),
+                ..SearchRequest::default()
+            },
+        );
+
+        assert!(
+            result.contains(
+                "<guidance>Message existing agents in this Session Tree. You cannot start child agents.\n- interrupt: stop a child's current Turn; the child stays available.\n- list: your children.</guidance>"
+            ),
+            "{result}"
+        );
+        assert!(!result.contains("Start child agents"), "{result}");
+        assert!(!result.contains("spawn:"), "{result}");
+        assert!(!result.contains("Spawn only for new work."), "{result}");
+        assert!(!result.contains("list_configs:"), "{result}");
     }
 
     ///

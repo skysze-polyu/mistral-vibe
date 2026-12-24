@@ -6,6 +6,7 @@ from typing import Protocol
 
 from vibe.app_server.models import IdentityEntityView, IdentityView
 from vibe.core.config import VibeConfigSchema
+from vibe.core.config._self_hosted import skips_console_reads
 from vibe.core.identity import (
     HttpIdentityGateway,
     IdentityGateway,
@@ -15,10 +16,10 @@ from vibe.core.identity import (
 )
 from vibe.core.identity_cache import IdentityCache
 from vibe.core.platform_auth import (
-    CachedPrincipal,
     PlatformCredentialProvider,
     PlatformCredentialSnapshot,
     ResolvedCredentialProvider,
+    cached_principal_for,
 )
 from vibe.core.platform_auth._mistral import (
     default_platform_credentials,
@@ -105,8 +106,12 @@ class IdentityController:
             credentials, base_url=provider.api_base
         )
         account_context: WhoAmIResult | None = None
-        if not include_tenant and await _is_oidc_credential(
-            credentials, base_url=provider.api_base
+        # The tenant's names come from the console's account read, which a
+        # self-hosted server does not serve to a token.
+        if (
+            not include_tenant
+            and not skips_console_reads(self._agent_loop.config, credentials)
+            and await _is_oidc_credential(credentials, base_url=provider.api_base)
         ):
             account_context = await self._read_oidc_account_context(credentials)
         return _to_view(
@@ -163,10 +168,9 @@ async def _is_oidc_credential(
 ) -> bool:
     if isinstance(credentials, ResolvedCredentialProvider):
         return credentials.snapshot.kind == "oidc_id_token"
-    if isinstance(credentials, CachedPrincipal):
-        principal = credentials.cached_principal()
-        if isinstance(principal, str) and is_user_principal(principal):
-            return True
+    principal = cached_principal_for(credentials, base_url)
+    if isinstance(principal, str) and is_user_principal(principal):
+        return True
     try:
         async with asyncio.timeout(_ACCOUNT_CONTEXT_TIMEOUT_SECONDS):
             snapshot = await resolve_snapshot(credentials, base_url)

@@ -86,14 +86,14 @@ pub(crate) use testing::{
     HookToolKey, HookToolTarget, ImageCostRule, ImageDeliveryMode, ImageDeliverySettings,
     InputModality, ModelFacts, ModelInputUpdate, ModelMessageUpdate, ModelToolCatalogUpdate,
     Notification, NotificationLevel, NotificationSource, PendingActionInspection,
-    PendingCompletionPurpose, PendingLifecycleHook, PreAgentTurnOutput, PreToolCallOutput,
-    ProcessTerminalStatus, ProgramExecution, ProgrammaticToolSettings, ProtocolError,
-    ProvidedToolCall, ProvidedToolDefinition, ProvidedToolExposure, ReasoningContent,
-    RuntimeBuiltinToolCall, RuntimeBuiltinToolName, SessionStatus, SkillDefinition,
-    StateInspection, StoredMessageSource, StructuredContent, SubagentMode, TokenUsage,
-    ToolArguments, ToolBatch, ToolCall, ToolContext, ToolDefinition, ToolExecution,
-    ToolExecutionState, ToolGroupDefinition, ToolGroupMetadata, ToolOrigin, ToolOutcome,
-    ToolResult, ToolSettings, ToolTarget, Turn, TurnOutcome, TurnSettings, UserMessageMode,
+    PendingLifecycleHook, PreAgentTurnOutput, PreToolCallOutput, ProcessTerminalStatus,
+    ProgramExecution, ProgrammaticToolSettings, ProtocolError, ProvidedToolCall,
+    ProvidedToolDefinition, ProvidedToolExposure, ReasoningContent, RuntimeBuiltinToolCall,
+    RuntimeBuiltinToolName, SessionStatus, SkillDefinition, StateInspection, StoredMessageSource,
+    StructuredContent, SubagentMode, TokenUsage, ToolArguments, ToolBatch, ToolCall, ToolContext,
+    ToolDefinition, ToolExecution, ToolExecutionState, ToolGroupDefinition, ToolGroupMetadata,
+    ToolOrigin, ToolOutcome, ToolResult, ToolSettings, ToolTarget, Turn, TurnOutcome, TurnSettings,
+    UserMessageMode,
 };
 
 use std::sync::Arc;
@@ -379,7 +379,9 @@ fn carried_measurements(
         measured
     };
     let context = &next.settings.context;
-    if context.model_facts != current.model_facts {
+    // A new image limit alone is no model switch: the context the Session carries
+    // still fits as it did.
+    if context.model_facts.without_image_limit() != current.model_facts.without_image_limit() {
         validate_model_switch(next, next_tools, messages, measurements)?;
     } else if context.compaction_model_window != current.compaction_model_window {
         validate_compaction_window_switch(next, next_tools, messages, measurements)?;
@@ -533,6 +535,11 @@ fn patched_system_prompt(
 fn tool_catalog_source_changed(current: &HarnessConfig, next: &HarnessConfig) -> bool {
     current.settings.tools.command_environment != next.settings.tools.command_environment
         || current.settings.tools.bash != next.settings.tools.bash
+        || current
+            .settings
+            .tools
+            .subagents
+            .changes_tool_catalog(&next.settings.tools.subagents)
         || current
             .settings
             .prompts
@@ -915,6 +922,61 @@ mod tests {
                     .results_wake_guidance
             )
         );
+    }
+
+    #[test]
+    fn reconfigure_adopts_updated_subagent_limits_in_prompt_and_tool_catalog() {
+        let mut initial = config();
+        initial.settings.tools.subagents = serde_json::from_value(json!({
+            "mode": "enabled",
+            "concurrent_child_turn_limit": 2,
+            "max_depth": 1,
+            "current_depth": 0,
+        }))
+        .unwrap();
+        let state = advance(
+            initial_state(initial).unwrap(),
+            user_message("hello", UserMessageMode::Queue),
+        )
+        .unwrap()
+        .state;
+        let mut settings = state.config().settings.clone();
+        settings.tools.subagents = serde_json::from_value(json!({
+            "mode": "enabled",
+            "concurrent_child_turn_limit": 6,
+            "max_depth": 2,
+            "current_depth": 0,
+        }))
+        .unwrap();
+
+        let state = reconfigure(
+            state,
+            HarnessConfigUpdate {
+                settings: Some(settings),
+                ..HarnessConfigUpdate::default()
+            },
+        )
+        .unwrap();
+
+        let system = message_text(&state.context.messages()[0]);
+        assert!(system.contains("Limit on concurrent subagents in this Session Tree: 6."));
+        assert!(system.contains(
+            "Subagent depth limit below '/root': 2. Subagents at depth 2 below '/root' cannot start subagents of their own."
+        ));
+        assert!(!system.contains("Limit on concurrent subagents in this Session Tree: 2."));
+        let spawn_details =
+            state
+                .resolved_tools()
+                .search(crate::core::features::tool_discovery::SearchRequest {
+                    mode: crate::core::features::tool_discovery::SearchMode::Details,
+                    functions: vec!["agents.spawn".to_string()],
+                    ..Default::default()
+                });
+        assert!(spawn_details.contains("Limit on concurrent subagents in this Session Tree: 6."));
+        assert!(spawn_details.contains(
+            "Subagent depth limit below '/root': 2. Subagents at depth 2 below '/root' cannot start subagents of their own."
+        ));
+        assert!(!spawn_details.contains("Limit on concurrent subagents in this Session Tree: 2."));
     }
 
     #[test]
